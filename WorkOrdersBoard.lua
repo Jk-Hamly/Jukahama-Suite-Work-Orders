@@ -3,25 +3,20 @@ local addonName, ns = ...
 local GetTime = GetTime
 
 -- What the board knows: the posts of the players heard from (held while their digests keep
--- coming, so a poster who logs off drops out), the playing character's own posts (saved), who
--- has claimed each of them, and the claims the player has made on others' posts.
+-- coming, so a poster who logs off drops out), the playing character's own posts (saved), and
+-- the recipes they know. Players settle a post between them by whisper.
 local Board = {}
 ns.Board = Board
 
 -- A poster whose digest has not come for this long (seconds) is taken to be offline; digests
--- come every DIGEST_SECONDS (WorkOrdersComms.lua). The most posters held, and claimants per post.
+-- come every DIGEST_SECONDS (WorkOrdersComms.lua). The most posters held.
 Board.OFFLINE_SECONDS = 720
 local MAX_POSTERS = 500
-local MAX_CLAIMANTS = 10
 
 -- Sender "Name-Realm" -> { revision, seenAt, posts, pending (posts being received),
 -- pendingRevision, askedAt }.
 local posters = {}
 local posterCount = 0
--- Own post ID -> { [claimant] = true }, this session.
-local claimsOnOwn = {}
--- "Sender#postID" -> "waiting", "accepted" or "declined": the player's claims, this session.
-local ownClaims = {}
 
 -- Asks the board's window to show what changed (on the next frame, while it is open).
 local function Changed()
@@ -183,6 +178,24 @@ function Board:AddOwnPost(post)
   return true
 end
 
+-- Returns the player's live service for a profession, or nil.
+function Board:GetOwnService(profession)
+  for _, post in ipairs(self:GetOwnPosts()) do
+    if post.kind == ns.Protocol.SERVICE and post.profession == profession then
+      return post
+    end
+  end
+end
+
+-- Changes one of the player's posts in place (its materials code, fee and note), sent out again.
+function Board:UpdateOwnPost(id, materials, fee, note)
+  local post = self:GetOwnPost(id)
+  if post and (post.materials ~= materials or post.fee ~= fee or post.note ~= note) then
+    post.materials, post.fee, post.note = materials, fee, note
+    OwnChanged()
+  end
+end
+
 -- Removes one of the player's posts (done, or no longer wanted).
 function Board:RemoveOwnPost(id)
   local posts = self:GetOwnPosts()
@@ -191,56 +204,58 @@ function Board:RemoveOwnPost(id)
       table.remove(posts, i)
     end
   end
-  claimsOnOwn[id] = nil
   OwnChanged()
 end
 
--- Gives one of the player's posts to a claimant (nil: back to no one), shown to everyone.
-function Board:SetTaker(id, taker)
-  local post = self:GetOwnPost(id)
-  if post then
-    post.taker = taker
-    OwnChanged()
-  end
+-- Returns the recipes the playing character knows of a profession (recipe -> true), or nil before
+-- its window has been opened.
+function Board:GetKnown(profession)
+  local known = ns.GetOwnRecord().known
+  return known and known[profession]
 end
 
--- Notes a claim on one of the player's posts. Returns the post when the claim is new.
-function Board:AddClaim(id, claimant)
-  local post = self:GetOwnPost(id)
-  if not post then
-    return nil
-  end
-  local claims = claimsOnOwn[id]
-  if not claims then
-    claims = {}
-    claimsOnOwn[id] = claims
-  end
-  if claims[claimant] then
-    return nil
-  end
+-- Returns how many recipes of a profession the playing character knows (0 before its window has
+-- been opened).
+function Board:CountKnown(profession)
   local count = 0
-  for _ in pairs(claims) do
+  for _ in pairs(self:GetKnown(profession) or {}) do
     count = count + 1
   end
-  if count >= MAX_CLAIMANTS then
-    return nil
+  return count
+end
+
+-- Records the recipes of a profession the playing character knows (recipe -> true); a service of
+-- theirs for it is sent again when they changed.
+function Board:SetKnown(profession, learned)
+  local record = ns.GetOwnRecord()
+  record.known = record.known or {}
+  local old = record.known[profession] or {}
+  local isChanged = false
+  for recipe in pairs(learned) do
+    isChanged = isChanged or not old[recipe]
   end
-  claims[claimant] = true
+  for recipe in pairs(old) do
+    isChanged = isChanged or not learned[recipe]
+  end
+  record.known[profession] = learned
+  if not isChanged then
+    return
+  end
+  for _, post in ipairs(record.posts) do
+    if post.kind == ns.Protocol.SERVICE and post.profession == profession then
+      OwnChanged()
+      return
+    end
+  end
   Changed()
-  return post
 end
 
--- Returns the claimants of one of the player's posts (name -> true), or nil.
-function Board:GetClaims(id)
-  return claimsOnOwn[id]
-end
-
--- Returns, and sets, the state of the player's claim on a sender's post.
-function Board:GetOwnClaim(sender, id)
-  return ownClaims[sender .. "#" .. id]
-end
-
-function Board:SetOwnClaim(sender, id, state)
-  ownClaims[sender .. "#" .. id] = state
-  Changed()
+-- Adds one recipe the playing character just learned to its profession's known recipes.
+function Board:AddKnown(profession, recipe)
+  local learned = {}
+  for known in pairs(self:GetKnown(profession) or {}) do
+    learned[known] = true
+  end
+  learned[recipe] = true
+  self:SetKnown(profession, learned)
 end

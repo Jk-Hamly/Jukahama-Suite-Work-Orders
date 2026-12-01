@@ -16,21 +16,39 @@ Protocol.MAX_NOTE_BYTES = 120
 Protocol.MAX_POSTS = 10
 Protocol.MAX_FEE = 100000 * 10000
 local MAX_NUMBER = 2147483647
+local MAX_MESSAGE_BYTES = 255
 local MAX_NAME_BYTES = 64
 
 -- Message kinds: a poster's digest (its posts' revision and count), a hello from someone who
--- just came online, a query for a poster's posts, one post, the end of the posts, a claim of a
--- post (an order taken or a service asked for), and the poster's answer to it.
+-- just came online, a query for a poster's posts, one post, and the end of the posts. Players
+-- settle a post between them by whisper.
 Protocol.DIGEST, Protocol.HELLO, Protocol.QUERY = "D", "H", "Q"
 Protocol.POST, Protocol.END = "P", "E"
-Protocol.CLAIM, Protocol.ANSWER = "C", "A"
 
 -- A post is an order (a customer's) or a service (a crafter's); the materials come from the
--- customer or the crafter.
+-- customer, the crafter, or either (a service), and a "+" after says the materials' cost comes on
+-- top of the fee.
 Protocol.ORDER, Protocol.SERVICE = "O", "S"
 Protocol.CUSTOMER_MATERIALS, Protocol.CRAFTER_MATERIALS = "C", "P"
+Protocol.EITHER_MATERIALS, Protocol.PLUS_COST = "B", "+"
 local KINDS = { O = true, S = true }
-local MATERIALS = { C = true, P = true }
+local MATERIALS = { C = true, P = true, B = true, ["C+"] = true, ["P+"] = true, ["B+"] = true }
+
+-- Returns the materials code for who may bring them (at least one) and whether their cost comes
+-- on top of the fee.
+function Protocol.MaterialsCode(isCustomer, isCrafter, isPlusCost)
+  local code = isCustomer and isCrafter and Protocol.EITHER_MATERIALS
+    or isCrafter and Protocol.CRAFTER_MATERIALS or Protocol.CUSTOMER_MATERIALS
+  return isPlusCost and code .. Protocol.PLUS_COST or code
+end
+
+-- Returns who may bring the materials of a code (the customer, the crafter) and whether their
+-- cost comes on top of the fee.
+function Protocol.ReadMaterials(code)
+  local who = code:sub(1, 1)
+  return who ~= Protocol.CRAFTER_MATERIALS, who ~= Protocol.CUSTOMER_MATERIALS,
+    code:sub(2, 2) == Protocol.PLUS_COST
+end
 
 -- Returns text cut to at most maxBytes without splitting a character.
 local function CutText(text, maxBytes)
@@ -79,19 +97,70 @@ function Protocol.End(revision, count)
   return Write(Protocol.END, revision, count)
 end
 
-function Protocol.Claim(id)
-  return Write(Protocol.CLAIM, id)
+-- The letters a list of known recipes is written in, six recipes to a letter (none is a
+-- separator or "|"), and each letter's value.
+local KNOWN_LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+local KNOWN_BITS = 6
+local letterValues = {}
+for i = 1, #KNOWN_LETTERS do
+  letterValues[KNOWN_LETTERS:sub(i, i)] = i - 1
 end
 
-function Protocol.Answer(id, isAccepted)
-  return Write(Protocol.ANSWER, id, isAccepted and "1" or "0")
+-- Writes which of a profession's recipes (its rows in the recipe data, in their order) are known
+-- (known: recipe -> true): one bit per recipe, six to a letter.
+function Protocol.EncodeKnown(rows, known)
+  local letters = {}
+  for first = 1, #rows, KNOWN_BITS do
+    local value, bitValue = 0, 1
+    for i = first, math.min(first + KNOWN_BITS - 1, #rows) do
+      if known[rows[i][1]] then
+        value = value + bitValue
+      end
+      bitValue = bitValue * 2
+    end
+    letters[#letters + 1] = KNOWN_LETTERS:sub(value + 1, value + 1)
+  end
+  return table.concat(letters)
+end
+
+-- Reads known recipes written by EncodeKnown against the same rows; returns the recipe IDs, or
+-- nil when the text cannot be theirs (another length, a letter not used).
+function Protocol.DecodeKnown(rows, text)
+  if #text ~= math.ceil(#rows / KNOWN_BITS) then
+    return nil
+  end
+  local recipes = {}
+  for index = 1, #text do
+    local value = letterValues[text:sub(index, index)]
+    if not value then
+      return nil
+    end
+    local first = (index - 1) * KNOWN_BITS
+    for offset = 1, KNOWN_BITS do
+      if value % 2 == 1 and rows[first + offset] then
+        recipes[#recipes + 1] = rows[first + offset][1]
+      end
+      value = math.floor(value / 2)
+    end
+  end
+  return recipes
 end
 
 -- Writes one of the sender's posts: { id, kind, profession, recipe (0: any), materials, fee,
--- taker (who it was given to, "" for no one), note }.
-function Protocol.Post(revision, post)
+-- note }, with an empty field where version 0.1.0 wrote who took it; a service also carries the
+-- recipes its crafter knows (knownCount: how many recipes the profession has, known: EncodeKnown's
+-- text).
+function Protocol.Post(revision, post, knownCount, known)
+  if known then
+    -- The note gives way, so the message keeps to its 255 bytes with the recipes in it.
+    local rest = Write(Protocol.POST, revision, post.id, post.kind, post.profession, post.recipe,
+      post.materials, post.fee, "", "", knownCount, known)
+    local note = CutText(Protocol.CleanNote(post.note), math.max(0, MAX_MESSAGE_BYTES - #rest))
+    return Write(Protocol.POST, revision, post.id, post.kind, post.profession, post.recipe,
+      post.materials, post.fee, "", note, knownCount, known)
+  end
   return Write(Protocol.POST, revision, post.id, post.kind, post.profession, post.recipe,
-    post.materials, post.fee, post.taker or "", Protocol.CleanNote(post.note))
+    post.materials, post.fee, "", Protocol.CleanNote(post.note))
 end
 
 -- Splits a message into fields (into the reused list fields) and returns its kind, or nil for a
@@ -100,7 +169,7 @@ function Protocol.Split(text, fields)
   for i = #fields, 1, -1 do
     fields[i] = nil
   end
-  if type(text) ~= "string" or #text > 255 then
+  if type(text) ~= "string" or #text > MAX_MESSAGE_BYTES then
     return nil
   end
   for field in (text .. SEPARATOR):gmatch("(.-)" .. SEPARATOR) do
@@ -119,9 +188,11 @@ end
 
 -- Returns a post read from a split POST message, or nil when any field is wrong. isRecipe(
 -- profession, recipe) says whether a recipe is one of that profession's; professions maps the
--- professions' skill lines to true.
-function Protocol.ReadPost(fields, professions, isRecipe)
-  if #fields ~= 11 then
+-- professions' skill lines to true; recipeRows(profession) returns its rows in the recipe data.
+-- A service's known recipes become post.known (a list of recipe IDs), when the sender's recipe
+-- data matches this one's (the same count); otherwise the service shows without them.
+function Protocol.ReadPost(fields, professions, isRecipe, recipeRows)
+  if #fields ~= 11 and #fields ~= 13 then
     return nil
   end
   local id, profession = ReadNumber(fields[4]), ReadNumber(fields[6])
@@ -138,7 +209,20 @@ function Protocol.ReadPost(fields, professions, isRecipe)
   if taker ~= "" and (#taker > MAX_NAME_BYTES or not taker:match("^[^%s|~%-]+%-[^%s|~]+$")) then
     return nil
   end
+  local known
+  if #fields == 13 then
+    local count, rows = ReadNumber(fields[12]), recipeRows(profession)
+    if kind ~= Protocol.SERVICE or not count then
+      return nil
+    end
+    if count == #rows then
+      known = Protocol.DecodeKnown(rows, fields[13])
+      if not known then
+        return nil
+      end
+    end
+  end
   return { id = id, kind = kind, profession = profession, recipe = recipe,
-    materials = materials, fee = fee, taker = taker ~= "" and taker or nil,
-    note = Protocol.CleanNote(fields[11]) }
+    materials = materials, fee = fee,
+    note = Protocol.CleanNote(fields[11]), known = known }
 end

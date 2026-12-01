@@ -44,7 +44,6 @@ local queueTexts, queueTypes, queueTargets = {}, {}, {}
 local queueFirst, queueLast = 1, 0
 local sendTicker
 local resumeAt = 0
-local playerKey
 local isEnabled = false
 -- Player -> when their last query, and their last hello, was answered.
 local queryAnsweredAt, helloAnsweredAt = {}, {}
@@ -128,6 +127,22 @@ local function Broadcast(text)
   end
 end
 
+-- Returns the message for one of the player's posts: a service with the recipes they know of its
+-- profession, once its window has been opened.
+local function GetPostText(record, post)
+  local known = post.kind == Protocol.SERVICE and record.known and record.known[post.profession]
+  if known then
+    local rows = ns.RECIPES[post.profession] or {}
+    return Protocol.Post(record.revision, post, #rows, Protocol.EncodeKnown(rows, known))
+  end
+  return Protocol.Post(record.revision, post)
+end
+
+-- Returns a profession's rows in the recipe data, for reading the recipes a service carries.
+local function GetRecipeRows(profession)
+  return ns.RECIPES[profession] or {}
+end
+
 -- Sends all of the player's posts and their end, by whisper to target or to everyone (chatType
 -- nil); all of them or, when the queue has no room for all, none (a part would be dropped).
 function SendPosts(chatType, target)
@@ -138,7 +153,7 @@ function SendPosts(chatType, target)
     return
   end
   for _, post in ipairs(record.posts) do
-    local text = Protocol.Post(record.revision, post)
+    local text = GetPostText(record, post)
     if chatType then
       Send(text, chatType, target)
     else
@@ -187,24 +202,18 @@ local function AnswerHello(target)
   end)
 end
 
--- Tells the player what came of a claim they made, or that someone claimed their post.
-local function OnClaim(sender, id)
-  local post = ns.Board:AddClaim(id, sender)
-  if post then
-    Jukahama:Print(L["%s wants to take your work order: %s. Open /juka orders to answer."]
-      :format(Ambiguate(sender, "none"), ns.GetPostName(post)))
-  end
-end
+-- The forms the player's own name takes in senders, made the first time a message comes. A
+-- WoW Forever name has two words ("Juka Hama"), which the game reports as a name and a realm
+-- ("Juka-Hama"); a sender may come as either, or as the first word alone.
+local ownNames
 
-local function OnAnswer(sender, id, isAccepted)
-  if ns.Board:GetOwnClaim(sender, id) ~= "waiting" then
-    return
+-- True when a sender is the player.
+local function IsPlayer(sender)
+  if not ownNames then
+    local key = ns.GetPlayerKey()
+    ownNames = { [key] = true, [key:gsub("%-", " ")] = true, [key:match("^[^%-]+")] = true }
   end
-  ns.Board:SetOwnClaim(sender, id, isAccepted and "accepted" or "declined")
-  local post = ns.Board:GetPost(sender, id)
-  local name = post and ns.GetPostName(post) or L["a work order"]
-  Jukahama:Print((isAccepted and L["%s accepted you for %s. Whisper them to trade."]
-    or L["%s declined you for %s."]):format(Ambiguate(sender, "none"), name))
+  return ownNames[sender] == true
 end
 
 -- Reads a message from another player's addon. Anything not as it must be is dropped.
@@ -212,8 +221,8 @@ local function OnAddonMessage(_, _, prefix, text, chatType, sender)
   if prefix ~= Protocol.PREFIX or issecretvalue(text) or issecretvalue(sender) then
     return
   end
-  playerKey = playerKey or ns.GetPlayerKey()
-  if sender == playerKey then
+  -- Senders are kept as the game reports them: that is the name a whisper reaches.
+  if IsPlayer(sender) then
     if selfTest then
       selfTest[chatType] = true
     end
@@ -237,7 +246,7 @@ local function OnAddonMessage(_, _, prefix, text, chatType, sender)
     end
   elseif kind == Protocol.POST then
     local revision = Protocol.Number(fields, 3)
-    local post = revision and Protocol.ReadPost(fields, ns.PROFESSIONS, ns.IsRecipe)
+    local post = revision and Protocol.ReadPost(fields, ns.PROFESSIONS, ns.IsRecipe, GetRecipeRows)
     if post then
       ns.Board:AddPendingPost(sender, revision, post)
     end
@@ -246,21 +255,9 @@ local function OnAddonMessage(_, _, prefix, text, chatType, sender)
     if revision and count then
       ns.Board:FinishPosts(sender, revision, count)
     end
-  elseif chatType ~= "WHISPER" then
-    -- Queries, claims and answers are between two players only.
-    return
-  elseif kind == Protocol.QUERY then
+  elseif kind == Protocol.QUERY and chatType == "WHISPER" then
+    -- Queries are between two players only.
     SendPostsTo(sender)
-  elseif kind == Protocol.CLAIM then
-    local id = Protocol.Number(fields, 3)
-    if id then
-      OnClaim(sender, id)
-    end
-  elseif kind == Protocol.ANSWER then
-    local id = Protocol.Number(fields, 3)
-    if id and (fields[4] == "1" or fields[4] == "0") then
-      OnAnswer(sender, id, fields[4] == "1")
-    end
   end
 end
 
@@ -340,17 +337,6 @@ function Comms:OwnPostsChanged()
     SendPosts(nil)
     BroadcastDigest()
   end)
-end
-
--- Claims a sender's post (takes an order, or asks for a service), by whisper to its poster.
-function Comms:Claim(sender, id)
-  ns.Board:SetOwnClaim(sender, id, "waiting")
-  Send(Protocol.Claim(id), "WHISPER", sender)
-end
-
--- Answers a claim on one of the player's posts, by whisper to the claimant.
-function Comms:Answer(claimant, id, isAccepted)
-  Send(Protocol.Answer(id, isAccepted), "WHISPER", claimant)
 end
 
 -- True while the hidden channel is joined.

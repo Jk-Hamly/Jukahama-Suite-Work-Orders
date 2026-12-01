@@ -4,24 +4,33 @@ local Jukahama = Jukahama
 local L = Jukahama.L
 local Module = ns.module
 local Protocol = ns.Protocol
+local Style = Jukahama.Style
 
--- The work orders window: the core's book window (Book.lua), as the Warband Journal's, with two
--- pages chosen by its side tabs: posting work orders (WorkOrdersPostPage.lua) and fulfilling
--- them (WorkOrdersFulfilPage.lua). Shared here: how a post is named and described.
+-- The work orders window: the core's book window (Book.lua), as the Warband Journal's, with four
+-- pages chosen by its side tabs: posting work orders and finding services (a customer's), posting
+-- services and fulfilling work orders (a crafter's); the posting pages are WorkOrdersPostPage.lua,
+-- the browsing ones WorkOrdersFulfilPage.lua. Shared here: how a post is named and described.
 local Window = {}
 ns.Window = Window
 ns.Pages = ns.Pages or {}
 
 local book
 -- The pages in the side tabs' order, top to bottom.
-local PAGE_ORDER = { "post", "fulfil" }
+-- A customer's two (post orders, find services), then a crafter's two (post services, fulfil).
+local PAGE_ORDER = { "post", "find", "services", "fulfil" }
 
--- Returns a post's name: its recipe's, or for a service of a whole profession, the profession.
-function ns.GetPostName(post)
+-- Returns a post's name: its recipe's, or for a service of a whole profession, the profession
+-- and how many recipes of it its crafter knows (knownCount, or the post's known recipes).
+function ns.GetPostName(post, knownCount)
   if post.recipe ~= 0 then
     return (ns.GetRecipeLook(post.recipe)) or L["Recipe %d"]:format(post.recipe)
   end
-  return L["%s (any recipe)"]:format(ns.PROFESSION_NAMES[post.profession] or "")
+  local profession = ns.PROFESSION_NAMES[post.profession] or ""
+  local count = knownCount or post.known and #post.known
+  if count and count > 0 then
+    return L["%s (%d recipes)"]:format(profession, count)
+  end
+  return L["%s (any recipe)"]:format(profession)
 end
 
 -- Returns a post's icon: the item its recipe makes (or the recipe's own), else its profession's.
@@ -30,40 +39,24 @@ function ns.GetPostIcon(post)
     or Jukahama.Style.WorkOrders.PROFESSION_ICONS[post.profession]
 end
 
--- Returns what a post is: "Order: Enchanting".
-function ns.GetPostKindText(post)
-  return L["%s: %s"]:format(post.kind == Protocol.ORDER and L["Order"] or L["Service"],
-    ns.PROFESSION_NAMES[post.profession] or "")
+-- Returns a post's fee as shown: gold, silver and copper, with "+ materials" when their cost
+-- comes on top.
+function ns.GetFeeText(post)
+  local _, _, isPlusCost = Protocol.ReadMaterials(post.materials)
+  local fee = Style:FormatMoneyFull(post.fee)
+  return isPlusCost and L["%s + materials"]:format(fee) or fee
 end
 
--- Returns who brings a post's materials, as shown.
-function ns.GetMaterialsText(post)
-  return post.materials == Protocol.CUSTOMER_MATERIALS and L["The customer brings the materials"]
-    or L["The crafter brings the materials"]
+-- Returns who brings a post's materials, in short.
+function ns.GetMaterialsShortText(post)
+  local isCustomer, isCrafter = Protocol.ReadMaterials(post.materials)
+  return isCustomer and isCrafter and L["Either's materials"]
+    or isCustomer and L["Customer's materials"] or L["Crafter's materials"]
 end
 
--- Returns how many have claimed one of the player's posts.
-function ns.CountClaims(post)
-  local count = 0
-  for _ in pairs(ns.Board:GetClaims(post.id) or {}) do
-    count = count + 1
-  end
-  return count
-end
-
--- Returns a post's status for the player: who it went to, the claims on their own, or their claim
--- on another's.
-function ns.GetStatusText(sender, post, isOwn)
-  if post.taker then
-    return L["Taken by %s"]:format(Ambiguate(post.taker, "none"))
-  end
-  if isOwn then
-    local count = ns.CountClaims(post)
-    return count > 0 and L["%d want it"]:format(count) or L["Open"]
-  end
-  local claim = ns.Board:GetOwnClaim(sender, post.id)
-  return claim == "waiting" and L["Asked"] or claim == "accepted" and L["Accepted"]
-    or claim == "declined" and L["Declined"] or L["Open"]
+-- Returns a post's second line: who brings the materials, and its fee.
+function ns.GetFeeLine(post)
+  return L["%s, %s"]:format(ns.GetMaterialsShortText(post), ns.GetFeeText(post))
 end
 
 -- Returns where posts are shared.
@@ -112,7 +105,8 @@ function Window:QueueRefresh()
   C_Timer.After(0, RefreshShownPage)
 end
 
--- Opens the window on a page ("post" or "fulfil"; the last one shown without it).
+-- Opens the window on a page ("post", "find", "services" or "fulfil"; the last one shown
+-- without it).
 function Module:OpenWindow(pageKey)
   local start = debugprofilestop()
   local isFirst = not book

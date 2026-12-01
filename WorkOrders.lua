@@ -35,6 +35,9 @@ ns.PROFESSION_NAMES = {
   [356] = L["Fishing"], [393] = L["Skinning"], [755] = L["Jewelcrafting"],
   [773] = L["Inscription"],
 }
+-- The gathering professions (Herbalism, Mining, Skinning) and Fishing: no services are offered
+-- for them.
+ns.NO_SERVICE_PROFESSIONS = { [182] = true, [186] = true, [393] = true, [356] = true }
 -- The professions the recipe data has, and recipe spell ID -> its row ({ spell, lowest skill,
 -- item made, reagents }) and its profession; made on first use.
 ns.PROFESSIONS = {}
@@ -73,6 +76,20 @@ function ns.GetRecipeLook(recipe)
   local row = ns.GetRecipeRow(recipe)
   local icon = row and row[3] ~= 0 and C_Item.GetItemIconByID(row[3])
   return C_Spell.GetSpellName(recipe), icon or C_Spell.GetSpellTexture(recipe)
+end
+
+-- Returns the professions the playing character has learned that work orders know (skill line ->
+-- true), read as Forever's profession book reads them: GetProfessions' primary and secondary
+-- professions, each one's skill line GetProfessionInfo's seventh value.
+function ns.GetPlayerProfessions()
+  local professions = {}
+  for _, index in pairs({ GetProfessions() }) do
+    local skillLine = select(7, GetProfessionInfo(index))
+    if skillLine and ns.PROFESSIONS[skillLine] then
+      professions[skillLine] = true
+    end
+  end
+  return professions
 end
 
 -- Returns the player's "Name-Realm", as the game reports senders.
@@ -115,6 +132,7 @@ function Module:OnEnable()
   Jukahama:RegisterCommand("orders", L["Open the work orders; 'test' checks that work orders "
     .. "reach other players."], OnCommand)
   ns.Comms:Enable()
+  ns.Known:Enable()
 end
 
 -- Re-applies the window's settings and where posts are shared after a profile change.
