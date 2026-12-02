@@ -2,7 +2,7 @@
 ## Title: Jukahama Suite - Work Orders
 ## IconTexture: Interface\Icons\INV_Misc_Gear_01
 ## Notes: Post and take crafting work orders and services with other players on the realm and in the guild.
-## Version: 0.1.1
+## Version: 0.1.2
 ## Dependencies: Jukahama_Suite_Core
 ## Group: Jukahama_Suite_Core
 
