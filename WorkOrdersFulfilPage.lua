@@ -122,7 +122,7 @@ local function GetDetailRows(post, isOwn, matches)
   for itemID, count in (data and data[4] or ""):gmatch("(%d+):(%d+)") do
     local id = tonumber(itemID)
     rows[#rows + 1] = { icon = C_Item.GetItemIconByID(id),
-      text = L["%s x%s"]:format(C_Item.GetItemNameByID(id) or L["Item %s"]:format(itemID), count) }
+      text = L["%s x%s"]:format(ns.GetItemName(id), count) }
   end
   return rows
 end

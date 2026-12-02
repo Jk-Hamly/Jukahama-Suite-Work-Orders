@@ -26,8 +26,16 @@ local SLOT_NAMES = {
   [17] = L["Two-handed weapon"], [23] = L["Off hand"],
 }
 
-local search, resultsBox, searchHint, typeDropdown, subtypeDropdown, itemDropdown
-local chosenIcon, chosenName, chosenAside, customerBox, crafterBox, plusCostText
+local searchPanel, typeDropdown, subtypeDropdown, itemDropdown
+local chosenSlot, chosenName, chosenType, chosenProfession, materialsHeading, chosenEmpty
+-- The material lines under the item chosen ({ icon, name, count, hover }), made as a recipe needs more of
+-- them, and reused.
+local materialLines = {}
+local chosenCard
+local customerBox, crafterBox, plusCostText
+-- The faction's wax seal (hidden until a work order is posted from the page on show) and its
+-- stamp, played as one posts.
+local seal, sealStamp
 local feeInput, noteBox, postButton, ownList, sharingText, emptyText
 -- What is being posted: the recipe chosen (0 for none) with its profession, the type and subtype
 -- browsed, and who brings the materials.
@@ -113,24 +121,116 @@ local function UpdatePostButton()
   postButton:SetEnabled(recipe ~= 0)
 end
 
--- Shows the item chosen (its icon, name and the profession that makes it), or asks for one.
-local function ShowChosen()
-  if recipe == 0 then
-    chosenIcon:Hide()
-    chosenName:SetText(L["No item chosen yet"])
-    chosenAside:SetText("")
+-- Shows the chosen item's tooltip beside its slot (an enchant's spell for one with no item).
+local function ShowSlotTooltip(slot)
+  GameTooltip:SetOwner(slot, "ANCHOR_RIGHT")
+  if slot.itemID then
+    GameTooltip:SetItemByID(slot.itemID)
   else
-    chosenIcon:SetTexture(select(2, ns.GetRecipeLook(recipe)))
-    chosenIcon:Show()
-    chosenName:SetText(ns.GetRecipeLook(recipe) or L["Recipe %d"]:format(recipe))
-    chosenAside:SetText(ns.PROFESSION_NAMES[profession] or "")
+    GameTooltip:SetSpellByID(recipe)
   end
-  UpdatePostButton()
+  GameTooltip:Show()
 end
 
--- Marks the chosen item's search result.
-local function UpdateResultHighlight(row)
-  Style:SetRowSelected(row, row.entry ~= nil and row.entry.recipe == recipe)
+-- Shows a material's item tooltip beside it.
+local function ShowMaterialTooltip(hover)
+  GameTooltip:SetOwner(hover, "ANCHOR_RIGHT")
+  GameTooltip:SetItemByID(hover.itemID)
+  GameTooltip:Show()
+end
+
+-- Returns the material line at index, made the first time a recipe needs that many: the
+-- material's icon, its name, and its count after it in a smaller font.
+local function GetMaterialLine(index)
+  local line = materialLines[index]
+  if not line then
+    local metrics = Style.WorkOrders
+    line = { icon = chosenCard:CreateTexture(nil, "ARTWORK") }
+    line.icon:SetSize(metrics.MATERIAL_ICON_SIZE, metrics.MATERIAL_ICON_SIZE)
+    line.name = Style:CreateSpellbookText(chosenCard, Spellbook.FONT_DETAIL)
+    line.name:SetPoint("LEFT", line.icon, "RIGHT", Style.Layout.SPACING, 0)
+    line.name:SetWordWrap(false)
+    line.count = chosenCard:CreateFontString(nil, "ARTWORK", metrics.ROW_ASIDE_FONT)
+    line.count:SetTextColor(unpack(metrics.ROW_ASIDE_COLOR))
+    line.count:SetPoint("BOTTOMLEFT", line.name, "BOTTOMRIGHT", Style.Layout.SPACING, 0)
+    -- The pointer over the material (its icon to its count) shows the item's tooltip.
+    line.hover = CreateFrame("Frame", nil, chosenCard)
+    line.hover:SetPoint("TOPLEFT", line.icon, "TOPLEFT")
+    line.hover:SetPoint("BOTTOMLEFT", line.icon, "BOTTOMLEFT")
+    line.hover:SetPoint("RIGHT", line.count, "RIGHT")
+    line.hover:EnableMouse(true)
+    line.hover:SetScript("OnEnter", ShowMaterialTooltip)
+    line.hover:SetScript("OnLeave", GameTooltip_Hide)
+    materialLines[index] = line
+  end
+  return line
+end
+
+-- Shows the materials a recipe needs in a grid under their heading, row by row
+-- (Style.WorkOrders.MATERIAL_COLUMNS across), each its icon, name, then its count; a name too long
+-- for its column is cut short. Hides the cells left from a recipe needing more.
+local function ShowMaterials(row)
+  local metrics = Style.WorkOrders
+  local columns = metrics.MATERIAL_COLUMNS
+  local columnWidth = (chosenCard:GetWidth() - 2 * metrics.FORM_CARD_PADDING) / columns
+  local rowHeight = metrics.MATERIAL_ICON_SIZE + metrics.CHOSEN_LINE_GAP
+  local shown = 0
+  for itemID, count in (row and row[4] or ""):gmatch("(%d+):(%d+)") do
+    shown = shown + 1
+    local line = GetMaterialLine(shown)
+    local column, gridRow = (shown - 1) % columns, math.floor((shown - 1) / columns)
+    line.icon:ClearAllPoints()
+    line.icon:SetPoint("TOPLEFT", materialsHeading, "BOTTOMLEFT", column * columnWidth,
+      -(metrics.MATERIALS_LIST_GAP + gridRow * rowHeight))
+    line.hover.itemID = tonumber(itemID)
+    line.icon:SetTexture(C_Item.GetItemIconByID(tonumber(itemID)))
+    line.count:SetText(L["x%s"]:format(count))
+    -- The name takes what the icon and count leave of the column.
+    line.name:SetWidth(0)
+    line.name:SetText(ns.GetItemName(tonumber(itemID)))
+    local room = columnWidth - metrics.MATERIAL_ICON_SIZE - 3 * Style.Layout.SPACING
+      - line.count:GetStringWidth()
+    if line.name:GetStringWidth() > room then
+      line.name:SetWidth(room)
+    end
+    for _, region in pairs(line) do
+      region:Show()
+    end
+  end
+  for i = shown + 1, #materialLines do
+    for _, region in pairs(materialLines[i]) do
+      region:Hide()
+    end
+  end
+end
+
+-- Shows the item chosen on its card: in a bag slot, its name, type and profession beside it, and
+-- under them the materials it needs; or asks for one.
+local function ShowChosen()
+  local isChosen = recipe ~= 0
+  for _, region in ipairs({ chosenSlot, chosenName, chosenType, chosenProfession,
+      materialsHeading }) do
+    region:SetShown(isChosen)
+  end
+  chosenEmpty:SetShown(not isChosen)
+  local row = isChosen and ns.GetRecipeRow(recipe) or nil
+  ShowMaterials(row)
+  if isChosen then
+    -- The item as in a bag, its quality's border round it; an enchant (no item) its spell's icon.
+    chosenSlot.itemID = row and row[3] ~= 0 and row[3] or nil
+    if chosenSlot.itemID then
+      chosenSlot:SetItem(chosenSlot.itemID)
+    else
+      chosenSlot:Reset()
+      chosenSlot:SetItemButtonTexture(select(2, ns.GetRecipeLook(recipe)))
+    end
+    chosenName:SetText(ns.GetRecipeLook(recipe) or L["Recipe %d"]:format(recipe))
+    local itemClass, subclass = row and row[5] or 0, row and row[6] or 0
+    chosenType:SetText(L["%s - %s"]:format(GetTypeName(itemClass),
+      GetSubtypeName(itemClass, subclass)))
+    chosenProfession:SetText(ns.PROFESSION_NAMES[profession] or "")
+  end
+  UpdatePostButton()
 end
 
 -- Chooses an item (from the search or the dropdowns), and shows its type and subtype in the
@@ -138,7 +238,6 @@ end
 local function ChooseItem(item)
   recipe, profession = item.recipe, item.profession
   chosenClass, chosenSubclass = item.class, item.subclass
-  resultsBox:ForEachFrame(UpdateResultHighlight)
   ShowChosen()
   if typeDropdown:IsVisible() then
     typeDropdown:GenerateMenu()
@@ -147,49 +246,23 @@ local function ChooseItem(item)
   end
 end
 
--- Lists the items whose names hold the search's text, across every profession.
-local function FillResults()
-  local text = search:GetText():lower()
-  local entries = {}
-  if text ~= "" then
-    for _, item in ipairs(GetItems()) do
-      if item.lowerName:find(text, 1, true) then
-        entries[#entries + 1] = item
-      end
+-- Fills matches with the items whose names hold the search's text, across every profession.
+local function FindItems(text, matches)
+  text = strtrim(text):lower()
+  if text == "" then
+    return
+  end
+  for _, item in ipairs(GetItems()) do
+    if item.lowerName:find(text, 1, true) then
+      matches[#matches + 1] = item
     end
   end
-  Style:SetListEntries(resultsBox, entries)
-  searchHint:SetShown(text == "")
 end
 
--- Chooses a clicked search result.
-local function OnResultClick(row)
-  ChooseItem(row.entry)
-end
-
--- Fills a pooled search result: the item's icon, name, and its profession beside it.
-local function InitializeResultRow(row, entry)
-  local metrics = Style.WorkOrders
-  if not row.label then
-    row.icon = row:CreateTexture(nil, "ARTWORK")
-    row.icon:SetSize(metrics.RECIPE_ICON_SIZE, metrics.RECIPE_ICON_SIZE)
-    row.icon:SetPoint("LEFT", Style.Layout.SPACING, 0)
-    row.label = Style:CreateSpellbookText(row, Spellbook.FONT_DETAIL)
-    row.label:SetPoint("LEFT", row.icon, "RIGHT", Style.Layout.SPACING, 0)
-    row.label:SetWordWrap(false)
-    row.aside = row:CreateFontString(nil, "ARTWORK", metrics.ROW_ASIDE_FONT)
-    row.aside:SetTextColor(unpack(metrics.ROW_ASIDE_COLOR))
-    row.aside:SetPoint("LEFT", row.label, "RIGHT", Style.Layout.SPACING, 0)
-    row:RegisterForClicks("LeftButtonUp")
-    row:SetScript("OnClick", OnResultClick)
-    Style:SetUpRowHighlight(row)
-  end
-  row.entry = entry
-  -- The icon as the row shows, so a long list of results costs nothing more.
-  row.icon:SetTexture(select(2, ns.GetRecipeLook(entry.recipe)))
-  row.label:SetText(entry.name)
-  row.aside:SetText(ns.PROFESSION_NAMES[entry.profession] or "")
-  UpdateResultHighlight(row)
+-- Returns a suggestion's text: the item's icon and name, and the profession that makes it on the
+-- right.
+local function DescribeItem(item)
+  return item.name, ns.PROFESSION_NAMES[item.profession], select(2, ns.GetRecipeLook(item.recipe))
 end
 
 -- The type, subtype and item dropdowns: a type chosen lists its subtypes, a subtype its items.
@@ -270,6 +343,12 @@ local function OnPostClick()
   end
   MoneyInputFrame_ResetMoney(feeInput)
   noteBox:SetText("")
+  -- Only a faction with a seal stamps one.
+  if seal:GetTexture() then
+    sealStamp:Stop()
+    seal:Show()
+    sealStamp:Play()
+  end
 end
 
 -- Builds the menu for one of the player's work orders: removing it, once done or no longer
@@ -318,14 +397,12 @@ local function CreateBrowseDropdown(area, width, readText, generator)
   return dropdown
 end
 
--- Makes one of the form's cards under above (or the page's top), across the page: a faint panel
--- with a thin ink border and its title; returns it and how far down its content starts. Its height is set once its
--- content is in (FinishCard).
-local function CreateFormCard(left, above, title)
+-- Makes one of the form's cards on the left page (placed by CreateForm): a faint panel with a
+-- thin ink border and its title; returns it and how far down its content starts.
+local function CreateFormCard(left, title)
   local metrics = Style.WorkOrders
   local card = CreateFrame("Frame", nil, left)
-  card:SetPoint("TOPLEFT", above, "BOTTOMLEFT", 0, -metrics.FORM_CARD_GAP)
-  card:SetPoint("RIGHT", left, "RIGHT")
+  card:SetHeight(metrics.FORM_CARD_HEIGHT)
   local tint = card:CreateTexture(nil, "BACKGROUND")
   tint:SetAllPoints()
   tint:SetColorTexture(unpack(metrics.FORM_CARD_TINT))
@@ -349,114 +426,169 @@ local function CreateFormCard(left, above, title)
   return card, metrics.FORM_CARD_PADDING + metrics.FORM_CARD_TITLE_HEIGHT
 end
 
--- Sizes a card to its content (which ends offset down it).
-local function FinishCard(card, offset)
-  card:SetHeight(offset + Style.WorkOrders.FORM_CARD_PADDING)
-end
-
--- Builds the form on the left page: the heading, then a card each for searching, browsing, and
--- the order's details (materials, commission, note); under them the faction's wax seal beside
--- the item chosen and a large Post button.
+-- Builds the form on the left page: the heading, then a card each for searching, browsing, the
+-- agreement (materials, commission, note) and the item chosen; under them the faction's wax seal
+-- and a large Post button.
 local function CreateForm(left)
   local metrics = Style.WorkOrders
-  local gap, padding = metrics.ROW_GAP, metrics.FORM_CARD_PADDING
+  local padding = metrics.FORM_CARD_PADDING
   local inner = metrics.FORM_CARD_INNER_WIDTH
   local _, line = Style:AddSpellbookHeading(left, L["Post a work order"])
 
-  -- Searching every profession's items.
-  local card, offset = CreateFormCard(left, line, L["Search"])
-  search = Style:CreateSearchBox(card)
-  search:SetPoint("TOPLEFT", padding + Style.Toolbar.SEARCH_INSET, -offset)
-  search:SetPoint("RIGHT", -padding, 0)
-  search.Instructions:SetText(L["Search every craftable item"])
-  search:HookScript("OnTextChanged", FillResults)
-  offset = offset + search:GetHeight() + gap
-  local view
-  resultsBox, view = Style:CreateScrollList(card, metrics.RECIPE_ROW_HEIGHT)
-  resultsBox:SetPoint("TOPLEFT", padding, -offset)
-  resultsBox:SetPoint("RIGHT", -padding - Style.Layout.SCROLLBAR_GAP, 0)
-  resultsBox:SetHeight(metrics.RESULTS_HEIGHT)
-  view:SetElementInitializer("Button", InitializeResultRow)
-  searchHint = Style:CreateSpellbookText(card, Spellbook.FONT_DETAIL)
-  searchHint:SetPoint("TOPLEFT", resultsBox, "TOPLEFT", Style.Layout.SPACING, 0)
-  searchHint:SetPoint("RIGHT", resultsBox, "RIGHT")
-  searchHint:SetText(L["Type an item's name, or browse for it below."])
-  FinishCard(card, offset + metrics.RESULTS_HEIGHT)
+  -- Searching every profession's items: the map's search bar, its suggestions dropping over the
+  -- cards below; closed as the page hides.
+  local searchCard, offset = CreateFormCard(left, L["Search"])
+  local card = searchCard
+  searchPanel = Style:CreateSuggestionSearch(card, padding, L["Search every craftable item"],
+    FindItems, DescribeItem, ChooseItem)
+  searchPanel:SetPoint("TOPLEFT", padding, -offset)
+  searchPanel:SetPoint("RIGHT", -padding, 0)
+  searchPanel:SetFrameLevel(left:GetFrameLevel() + metrics.SEARCH_FRAME_LEVEL)
+  card:SetHeight(offset + searchPanel:GetHeight() + padding)
+  left:HookScript("OnHide", function()
+    searchPanel:Close()
+  end)
 
-  -- Browsing by type and subtype, then picking the item.
-  card, offset = CreateFormCard(left, card, L["Browse"])
-  local half = (inner - Style.Layout.SPACING) / 2
-  typeDropdown = CreateBrowseDropdown(card, half, GetTypeText, GenerateTypeMenu)
+  -- Browsing by type and subtype, then picking the item: three dropdowns in a row.
+  local browseCard
+  browseCard, offset = CreateFormCard(left, L["Browse"])
+  card = browseCard
+  local third = (inner - 2 * Style.Layout.SPACING) / 3
+  typeDropdown = CreateBrowseDropdown(card, third, GetTypeText, GenerateTypeMenu)
   typeDropdown:SetPoint("TOPLEFT", padding, -offset)
-  subtypeDropdown = CreateBrowseDropdown(card, half, GetSubtypeText, GenerateSubtypeMenu)
+  subtypeDropdown = CreateBrowseDropdown(card, third, GetSubtypeText, GenerateSubtypeMenu)
   subtypeDropdown:SetPoint("LEFT", typeDropdown, "RIGHT", Style.Layout.SPACING, 0)
-  offset = offset + typeDropdown:GetHeight() + gap
-  itemDropdown = CreateBrowseDropdown(card, inner, GetItemText, GenerateItemMenu)
-  itemDropdown:SetPoint("TOPLEFT", padding, -offset)
-  FinishCard(card, offset + itemDropdown:GetHeight())
+  itemDropdown = CreateBrowseDropdown(card, third, GetItemText, GenerateItemMenu)
+  itemDropdown:SetPoint("LEFT", subtypeDropdown, "RIGHT", Style.Layout.SPACING, 0)
+  -- The three share the search bar's width (the card's, less its padding) as the card is sized.
+  card:SetScript("OnSizeChanged", function(_, width)
+    local share = (width - 2 * padding - 2 * Style.Layout.SPACING) / 3
+    typeDropdown:SetWidth(share)
+    subtypeDropdown:SetWidth(share)
+    itemDropdown:SetWidth(share)
+  end)
+  -- Only as tall as its row of dropdowns.
+  card:SetHeight(offset + typeDropdown:GetHeight() + padding)
 
-  -- The order's details: who brings the materials, the commission, and a note.
-  card, offset = CreateFormCard(left, card, L["Details"])
+  -- The item chosen: in a bag slot, with its name, type and profession beside it, and under them
+  -- the materials it needs, a line each; or a line asking for one.
+  chosenCard, offset = CreateFormCard(left, L["Selected Item"])
+  card = chosenCard
+  -- A bag slot holding the item, highlighted as under the pointer in a bag; its tooltip on hover.
+  -- Scaled up to be as tall as the three lines beside it; its offset is in its own scale.
+  chosenSlot = CreateFrame("ItemButton", nil, card)
+  chosenSlot:SetScale(metrics.CHOSEN_SLOT_SCALE)
+  chosenSlot:SetPoint("TOPLEFT", card, "TOPLEFT", padding / metrics.CHOSEN_SLOT_SCALE,
+    -(offset + metrics.CONTENT_GAP) / metrics.CHOSEN_SLOT_SCALE)
+  chosenSlot:LockHighlight()
+  chosenSlot:SetScript("OnEnter", ShowSlotTooltip)
+  chosenSlot:SetScript("OnLeave", GameTooltip_Hide)
+  chosenName = Style:CreateSpellbookText(card, Spellbook.FONT_NAME)
+  chosenName:SetPoint("TOPLEFT", chosenSlot, "TOPRIGHT", Spellbook.ENTRY_TEXT_GAP, 0)
+  chosenName:SetPoint("RIGHT", -padding, 0)
+  chosenName:SetWordWrap(false)
+  local above = chosenName
+  for _, key in ipairs({ "type", "profession" }) do
+    local text = card:CreateFontString(nil, "ARTWORK", metrics.ROW_ASIDE_FONT)
+    text:SetTextColor(unpack(metrics.ROW_ASIDE_COLOR))
+    text:SetPoint("TOPLEFT", above, "BOTTOMLEFT", 0, -metrics.CHOSEN_LINE_GAP)
+    if key == "type" then
+      chosenType = text
+    else
+      chosenProfession = text
+    end
+    above = text
+  end
+  materialsHeading = Style:CreateSpellbookText(card, Spellbook.FONT_NAME)
+  materialsHeading:SetPoint("TOPLEFT", chosenSlot, "BOTTOMLEFT", 0, -metrics.MATERIALS_GAP)
+  materialsHeading:SetText(L["Materials"])
+  chosenEmpty = Style:CreateSpellbookText(card, Spellbook.FONT_DETAIL)
+  chosenEmpty:SetPoint("TOPLEFT", padding, -offset)
+  chosenEmpty:SetPoint("RIGHT", -padding, 0)
+  chosenEmpty:SetText(L["Search for an item or browse to choose one."])
+
+  -- The agreement: who brings the materials, the commission, and a note.
+  local agreementCard
+  agreementCard, offset = CreateFormCard(left, L["Agreement"])
+  card = agreementCard
+  -- As far under the card's title as the item chosen is under its own.
+  offset = offset + metrics.CONTENT_GAP
   local label = AddLabel(card, L["Materials"], offset)
-  customerBox = Style:CreateCheckbox(card, L["I bring them"])
+  customerBox = Style:CreateCheckbox(card, L["Client provided"])
   customerBox:SetPoint("LEFT", label, "LEFT", metrics.LABEL_WIDTH, 0)
   customerBox:SetScript("OnClick", function()
     SetCrafterMaterials(false)
   end)
-  crafterBox = Style:CreateCheckbox(card, L["The crafter brings them"])
+  crafterBox = Style:CreateCheckbox(card, L["Crafter provided"])
   crafterBox:SetPoint("LEFT", customerBox, "LEFT", metrics.FORM_CHECK_COLUMN, 0)
   crafterBox:SetScript("OnClick", function()
     SetCrafterMaterials(true)
   end)
-  offset = offset + metrics.CARD_ROW_HEIGHT
+  offset = offset + metrics.FORM_ROW_HEIGHT
 
   -- The commission: gold, silver and copper, each with its coin.
   label = AddLabel(card, L["Commission"], offset)
-  feeInput = Style:CreateMoneyInput(card, "Jukahama_WorkOrdersOrderFee")
-  feeInput:SetPoint("LEFT", label, "LEFT", metrics.LABEL_WIDTH, 0)
+  -- The commission's and note's boxes start where the ticks' art does: their own art reaches
+  -- left of them, the ticks' starts inside theirs.
+  local boxStart = metrics.LABEL_WIDTH + Style.Options.EDIT_BOX_ART_INSET + Style.Checkbox.ART_INSET
+  -- The coins' boxes span the note's box under them.
+  feeInput = Style:CreateMoneyInput(card, "Jukahama_WorkOrdersOrderFee", inner - boxStart)
+  feeInput:SetPoint("LEFT", label, "LEFT", boxStart, 0)
   plusCostText = Style:CreateSpellbookText(card, Spellbook.FONT_DETAIL)
-  plusCostText:SetPoint("LEFT", feeInput, "RIGHT", metrics.CARD_COST_OFFSET, 0)
+  -- The coins' boxes fill the row, so the note sits at the card's top right, by its title.
+  plusCostText:SetPoint("TOPRIGHT", card, "TOPRIGHT", -padding, -padding)
   plusCostText:SetText(L["+ materials' cost"])
-  offset = offset + metrics.CARD_ROW_HEIGHT
+  offset = offset + metrics.FORM_ROW_HEIGHT
 
   label = AddLabel(card, L["Note"], offset)
-  noteBox = Style:CreateEditBox(card, inner - metrics.LABEL_WIDTH)
-  noteBox:SetPoint("LEFT", label, "LEFT", metrics.LABEL_WIDTH, 0)
+  noteBox = Style:CreateEditBox(card, inner - boxStart)
+  noteBox:SetPoint("LEFT", label, "LEFT", boxStart, 0)
   noteBox:SetMaxBytes(Protocol.MAX_NOTE_BYTES)
-  FinishCard(card, offset + noteBox:GetHeight())
 
-  -- At the page's foot: a large Post button in its middle, the item chosen in a large font midway
-  -- between it and the cards, and the faction's wax seal in the page's bottom-left corner.
-  postButton = Style:CreateButton(left, L["Post"])
+  -- At the page's foot: a large Post button in its middle, and the faction's wax seal in the
+  -- page's bottom-left corner.
+  postButton = Style:CreateButton(left, L["Post Work Order"])
   postButton:SetSize(metrics.POST_BUTTON_WIDTH, metrics.POST_BUTTON_HEIGHT)
   postButton:SetNormalFontObject(metrics.POST_BUTTON_FONT)
   postButton:SetHighlightFontObject(metrics.POST_BUTTON_FONT)
   postButton:SetDisabledFontObject(metrics.POST_BUTTON_DISABLED_FONT)
-  postButton:SetPoint("BOTTOM", left, "BOTTOM", 0, metrics.POST_BUTTON_BOTTOM)
+  -- In the page's middle, level with the seal's centre.
+  postButton:SetPoint("CENTER", left, "BOTTOM", 0, metrics.SEAL_SIZE / 2)
   postButton:SetScript("OnClick", OnPostClick)
-  local seal = left:CreateTexture(nil, "ARTWORK")
+  seal = left:CreateTexture(nil, "ARTWORK")
+  seal:Hide()
   seal:SetSize(metrics.SEAL_SIZE, metrics.SEAL_SIZE)
-  seal:SetPoint("BOTTOMLEFT", left, "BOTTOMLEFT")
-  local sealFile = metrics.FACTION_SEALS[UnitFactionGroup("player")]
-  if sealFile then
-    seal:SetTexture(sealFile)
-  else
-    seal:Hide()
+  seal:SetPoint("BOTTOMLEFT", left, "BOTTOMLEFT", metrics.SEAL_OFFSET_X, 0)
+  seal:SetRotation(metrics.SEAL_ROTATION)
+  -- Pressed onto the page as a work order posts: it drops in large and faint, and lands.
+  sealStamp = seal:CreateAnimationGroup()
+  local drop = sealStamp:CreateAnimation("Scale")
+  drop:SetScaleFrom(metrics.SEAL_STAMP_SCALE, metrics.SEAL_STAMP_SCALE)
+  drop:SetScaleTo(1, 1)
+  drop:SetDuration(metrics.SEAL_STAMP_SECONDS)
+  drop:SetSmoothing("IN")
+  local fade = sealStamp:CreateAnimation("Alpha")
+  fade:SetFromAlpha(0)
+  fade:SetToAlpha(1)
+  fade:SetDuration(metrics.SEAL_STAMP_SECONDS)
+  -- The stamp's sound as the seal lands.
+  sealStamp:SetScript("OnFinished", function()
+    C_Sound.PlaySound(Style.ClickSounds.STAMP)
+    C_Sound.PlaySound(Style.ClickSounds.STAMP_CONFIRM)
+  end)
+
+  -- Searching, browsing and the agreement under the heading, at their own heights; the item
+  -- chosen fills the room down to just above the seal.
+  local cardGap = metrics.FORM_CARD_GAP
+  searchCard:SetPoint("TOPLEFT", line, "BOTTOMLEFT", 0, -cardGap)
+  browseCard:SetPoint("TOPLEFT", searchCard, "BOTTOMLEFT", 0, -cardGap)
+  agreementCard:SetPoint("TOPLEFT", browseCard, "BOTTOMLEFT", 0, -cardGap)
+  chosenCard:SetPoint("TOPLEFT", agreementCard, "BOTTOMLEFT", 0, -cardGap)
+  chosenCard:SetPoint("BOTTOM", left, "BOTTOM", 0, metrics.SEAL_SIZE + cardGap)
+  for _, formCard in ipairs({ searchCard, browseCard, chosenCard, agreementCard }) do
+    formCard:SetPoint("RIGHT", left, "RIGHT")
   end
-  -- The room between the last card and the button, which the item chosen is centred in.
-  local chosenArea = CreateFrame("Frame", nil, left)
-  chosenArea:SetPoint("TOP", card, "BOTTOM")
-  chosenArea:SetPoint("BOTTOM", postButton, "TOP")
-  chosenArea:SetPoint("LEFT", left, "LEFT")
-  chosenArea:SetPoint("RIGHT", left, "RIGHT")
-  chosenName = Style:CreateSpellbookText(left, Spellbook.FONT_TITLE)
-  chosenName:SetPoint("CENTER", chosenArea, "CENTER")
-  chosenIcon = left:CreateTexture(nil, "ARTWORK")
-  chosenIcon:SetSize(metrics.CHOSEN_ICON_SIZE, metrics.CHOSEN_ICON_SIZE)
-  chosenIcon:SetPoint("RIGHT", chosenName, "LEFT", -Style.Layout.SPACING, 0)
-  chosenAside = left:CreateFontString(nil, "ARTWORK", metrics.DETAIL_ASIDE_FONT)
-  chosenAside:SetTextColor(unpack(metrics.ROW_ASIDE_COLOR))
-  chosenAside:SetPoint("BOTTOMLEFT", chosenName, "BOTTOMRIGHT", Style.Layout.SPACING, 0)
+  seal:SetTexture(metrics.FACTION_SEALS[UnitFactionGroup("player")])
 end
 
 -- Builds the page's two halves.
@@ -493,12 +625,14 @@ function PostPage:Refresh()
   Style:SetListEntries(ownList, posts)
   emptyText:SetShown(#posts == 0)
   sharingText:SetText(ns.GetSharingText())
-  UpdatePostButton()
+  -- Again, so material names that were still loading show.
+  ShowChosen()
 end
 
 -- Fills the page as it shows (the window's first update).
 function PostPage:Show()
-  FillResults()
+  -- A fresh form: the seal waits for the next work order posted.
+  seal:Hide()
   SetCrafterMaterials(isCrafterMaterials)
   ShowChosen()
   self:Refresh()

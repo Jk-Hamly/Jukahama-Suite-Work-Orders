@@ -59,6 +59,44 @@ function ns.GetFeeLine(post)
   return L["%s, %s"]:format(ns.GetMaterialsShortText(post), ns.GetFeeText(post))
 end
 
+-- Items whose names the game was asked to load (item ID -> true), until each arrives, and those
+-- it could not load (never asked again, so a missing item cannot refresh the page every frame).
+local loadingItems = {}
+local failedItems = {}
+
+-- An item asked for arrived: shows its name on the page on show (on the next frame, once for a
+-- burst), and stops listening once none is awaited.
+local function OnItemLoaded(_, _, itemID, success)
+  if loadingItems[itemID] then
+    loadingItems[itemID] = nil
+    failedItems[itemID] = not success or nil
+    if next(loadingItems) == nil then
+      Jukahama.Events:Unregister(Window, "ITEM_DATA_LOAD_RESULT")
+    end
+    Window:QueueRefresh()
+  end
+end
+
+-- Returns an item's name, or, while the game has not loaded it yet, a placeholder: the game is
+-- asked for it, and the page on show is refreshed once it arrives.
+function ns.GetItemName(itemID)
+  local name = C_Item.GetItemNameByID(itemID)
+  if name then
+    return name
+  end
+  if failedItems[itemID] then
+    return L["Item %s"]:format(itemID)
+  end
+  if not loadingItems[itemID] then
+    if next(loadingItems) == nil then
+      Jukahama.Events:Register(Window, "ITEM_DATA_LOAD_RESULT", OnItemLoaded)
+    end
+    loadingItems[itemID] = true
+    C_Item.RequestLoadItemDataByID(itemID)
+  end
+  return L["(loading)"]
+end
+
 -- Returns where posts are shared.
 function ns.GetSharingText()
   local settings = Module.db
