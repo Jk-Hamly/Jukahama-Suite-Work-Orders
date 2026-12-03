@@ -60,7 +60,11 @@ data that uses them.
   vendors' stock, dungeons' levels, where instance entrances lead and where bosses stand.
 - **WoW Forever and WoW Classic client tables** (from [wago.tools](https://wago.tools);
   Blizzard Entertainment's game data): where each instance portal stands, so every door of an
-  instance has its own entrance, and every recipe a work order can ask for, with its materials.
+  instance has its own entrance, every recipe a work order can ask for, with its materials, and
+  the flight masters the map finds the player from inside instances.
+- **[Dungeon Journal](https://www.curseforge.com/wow/addons/dungeonjournal)** by Exehn: the idea of
+  finding the player inside instances from the game's navigation distances to flight masters.
+  The map's way of doing it is written anew, with none of its code.
 
 Through forever-db:
 
