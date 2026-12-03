@@ -5,14 +5,19 @@ local L = Jukahama.L
 local Protocol = ns.Protocol
 local Style = Jukahama.Style
 local Spellbook = Style.Spellbook
+local Cards = ns.Cards
 
 -- The book's two browsing pages, made from one pattern: fulfilling work orders (crafters take the
 -- orders of the players online) and finding services (customers find the crafters online and the
 -- recipes they know). On the left, the posts of that kind, searched (a service also by the names
--- of its known recipes) and filtered by profession; on the right, the chosen post in full (an
--- order's materials, a service's known recipes, its note), with a button to whisper its poster:
--- the players settle it between them. The player's own posts of the page's kind are listed too,
--- marked as theirs, so they see them as others do.
+-- of its known recipes) and filtered by profession; on the right, the chosen post in full on
+-- cards: its item (in a bag slot, with an order's materials), its agreement (poster, materials,
+-- note, then the client's offer and for an order the crafter's own: the commission accepted, or
+-- their own price), and for a service its known recipes; with a button to whisper its poster,
+-- and for an order the faction's wax seal in the page's bottom-right corner (stamped as an offer
+-- is sent); the cards sit under the page's heading (Request, Service). A work order agreed with
+-- another crafter is not listed. The player's own posts of the page's kind are listed too, marked
+-- as theirs, so they see them as others do.
 ns.Pages = ns.Pages or {}
 
 -- The services' fee ranges the filter offers, in copper (each from min to max, both kept; none
@@ -101,29 +106,19 @@ local function SearchPost(post, isOwn, text)
   return count > 0, count > 0 and matches or nil, count
 end
 
--- Returns the rows under a post's heading: an order's materials (each item and how many), or a
--- service's known recipes, by name (only those of matches, recipe -> true, when given: the ones
--- a search found).
-local function GetDetailRows(post, isOwn, matches)
+-- Returns a service's known recipes as list rows, by name (only those of matches, recipe ->
+-- true, when given: the ones a search found).
+local function GetRecipeRows(post, isOwn, matches)
   local rows = {}
-  if post.kind == Protocol.SERVICE then
-    for _, recipe in ipairs(GetKnownList(post, isOwn) or {}) do
-      if not matches or matches[recipe] then
-        local name, icon = ns.GetRecipeLook(recipe)
-        rows[#rows + 1] = { icon = icon, text = name or L["Recipe %d"]:format(recipe) }
-      end
+  for _, recipe in ipairs(GetKnownList(post, isOwn) or {}) do
+    if not matches or matches[recipe] then
+      local name, icon = ns.GetRecipeLook(recipe)
+      rows[#rows + 1] = { icon = icon, text = name or L["Recipe %d"]:format(recipe) }
     end
-    table.sort(rows, function(a, b)
-      return a.text < b.text
-    end)
-    return rows
   end
-  local data = post.recipe ~= 0 and ns.GetRecipeRow(post.recipe)
-  for itemID, count in (data and data[4] or ""):gmatch("(%d+):(%d+)") do
-    local id = tonumber(itemID)
-    rows[#rows + 1] = { icon = C_Item.GetItemIconByID(id),
-      text = L["%s x%s"]:format(ns.GetItemName(id), count) }
-  end
+  table.sort(rows, function(a, b)
+    return a.text < b.text
+  end)
   return rows
 end
 
@@ -148,8 +143,11 @@ end
 -- posts (and filter ticks) of the professions the player has learned.
 local function CreateBrowsePage(kind, texts, isOwnProfessionsOnly)
   local page = { title = texts.title }
-  local search, postList, emptyText, noPostsText, filterDropdown
+  local search, postList, emptyText, noPostsText, filterDropdown, refreshButton
   local detail = {}
+  local isOrders = kind == Protocol.ORDER
+  -- Defined with the cards, used as each post shows: lays the agreement's cards out for the post.
+  local FitAgreementCard
   -- The chosen post, by its poster and ID, and whether it is the player's own; and the search's
   -- text (lower case) as last listed.
   local chosenSender, chosenID, isChosenOwn
@@ -196,6 +194,45 @@ local function CreateBrowsePage(kind, texts, isOwnProfessionsOnly)
     return chosenSender and ns.Board:GetPost(chosenSender, chosenID)
   end
 
+  -- Returns where the player's offer for the chosen work order stands: "agreed" (its poster
+  -- accepted it, or it is agreed with the player), "taken" (agreed with another crafter), "sent",
+  -- "declined", or nil before any offer; and the offer ({ fee, state }), if any.
+  local function GetDealState(post)
+    local offer = ns.Board:GetSentOffer(chosenSender, chosenID)
+    if post.taker then
+      return ns.Comms:IsPlayer(post.taker) and "agreed" or "taken", offer
+    end
+    return offer and offer.state, offer
+  end
+
+  -- Shows where the player's offer for a work order stands (under their offer), and lets them
+  -- offer while it is open.
+  local function ShowOffer(post)
+    local state, offer = GetDealState(post)
+    local poster = Ambiguate(chosenSender, "none")
+    local fee = Style:FormatMoneyFull(offer and offer.fee or post.fee)
+    -- Nothing to say before any offer: the buttons under the cards say it.
+    local text = ""
+    if state == "agreed" and not offer then
+      -- After a reload, or agreed before this session: the price offered is not known here.
+      text = L["%s accepted your offer. Trade them the item; the work order closes once they "
+        .. "have it."]:format(poster)
+    elseif state == "agreed" then
+      text = L["%s accepted your offer of %s. Trade them the item; the work order closes once "
+        .. "they have it."]:format(poster, fee)
+    elseif state == "taken" then
+      text = L["%s agreed this work order with another crafter."]:format(poster)
+    elseif state == "sent" then
+      text = L["Offer sent: %s. Waiting for %s to answer."]:format(fee, poster)
+    elseif state == "declined" then
+      text = L["%s declined your offer of %s. You can offer again."]:format(poster, fee)
+    end
+    detail.offerStatus:SetText(text)
+    local canOffer = state ~= "agreed" and state ~= "taken"
+    detail.acceptButton:SetEnabled(canOffer)
+    detail.offerButton:SetEnabled(canOffer)
+  end
+
   -- Shows the chosen post on the right page, or a line asking to choose one.
   local function ShowDetail()
     local post = GetChosenPost()
@@ -206,35 +243,43 @@ local function CreateBrowsePage(kind, texts, isOwnProfessionsOnly)
     end
     local known = GetKnownList(post, isChosenOwn)
     local professionName = ns.PROFESSION_NAMES[post.profession] or ""
-    -- Its title: a service's profession with how many recipes it knows beside it, an order's
-    -- recipe with its profession.
-    detail.icon:SetTexture(ns.GetPostIcon(post))
-    if kind == Protocol.SERVICE then
-      detail.title:SetText(professionName)
-      detail.aside:SetText(known and L["%d recipes"]:format(#known) or "")
+    -- The item: an order's in its slot with its materials; a service's recipe, or its whole
+    -- profession, with how many recipes it knows.
+    if isOrders then
+      detail.item:ShowRecipe(post.recipe, professionName)
     else
-      detail.title:SetText(ns.GetPostName(post))
-      detail.aside:SetText(professionName)
+      detail.item:ShowLines(ns.GetPostIcon(post), ns.GetPostName(post, known and #known),
+        professionName, known and L["%d recipes"]:format(#known) or L["Recipes not shared"])
     end
-    detail.aside:ClearAllPoints()
-    detail.aside:SetPoint("BOTTOMLEFT", detail.title, "BOTTOMLEFT",
-      detail.title:GetStringWidth() + Style.Layout.SPACING, 0)
-    -- Then who posted it, who brings the materials and the fee, on one line; and its note.
-    detail.info:SetText(L["%s, %s"]:format(isChosenOwn and L["You"]
-      or Ambiguate(chosenSender, "none"), ns.GetFeeLine(post)))
-    detail.note:SetText(post.note)
-    -- While a search found the service by some of its recipes, only those are listed.
-    local _, matches = SearchPost(post, isChosenOwn, searchText)
-    local rows = GetDetailRows(post, isChosenOwn, matches)
-    if kind == Protocol.SERVICE then
-      detail.listHeading:SetText(not known and L["Recipes provided: not shared"]
+    detail.itemCard:SetHeight(detail.item:GetFittedHeight())
+    -- The agreement: who posted it, who brings the materials, the note, and the fee.
+    local values = detail.values
+    values.poster:SetText(isChosenOwn and L["You"] or Ambiguate(chosenSender, "none"))
+    values.materials:SetText(ns.GetMaterialsShortText(post))
+    values.fee:SetText(ns.GetFeeText(post))
+    values.note:SetText(post.note ~= "" and post.note or L["None"])
+    if isOrders then
+      -- One's own work order takes no offer, but while testing (/juka orders self).
+      local canOffer = not isChosenOwn or ns.allowSelfOffers
+      if canOffer then
+        ShowOffer(post)
+      end
+      FitAgreementCard(canOffer)
+      -- The seal always sits in the page's corner (a faction with one); an offer stamps it.
+      if detail.seal:GetTexture() then
+        detail.seal:Show()
+      end
+    else
+      -- While a search found the service by some of its recipes, only those are listed.
+      local _, matches = SearchPost(post, isChosenOwn, searchText)
+      local rows = GetRecipeRows(post, isChosenOwn, matches)
+      detail.listCard.heading:SetText(not known and L["Recipes provided: not shared"]
         or matches and L["Recipes provided (%d/%d)"]:format(#rows, #known)
         or L["Recipes provided (%d)"]:format(#rows))
-    else
-      detail.listHeading:SetText(L["Materials needed"])
+      Style:SetListEntries(detail.list, rows)
+      FitAgreementCard(false)
     end
-    Style:SetListEntries(detail.list, rows)
-    -- No one to whisper about one's own post.
+    -- No one to whisper or offer to about one's own post.
     detail.whisper:SetShown(not isChosenOwn)
     detail.ownText:SetShown(isChosenOwn == true)
     detail.whisper:SetText(L["Whisper %s"]:format(Ambiguate(chosenSender, "none")))
@@ -250,6 +295,11 @@ local function CreateBrowsePage(kind, texts, isOwnProfessionsOnly)
   local function OnPostClick(row)
     chosenSender, chosenID, isChosenOwn = row.entry.sender, row.entry.post.id, row.entry.isOwn
     postList:ForEachFrame(UpdateHighlight)
+    -- The price box starts at the order's own commission, or the price the player offered.
+    if isOrders then
+      local offer = ns.Board:GetSentOffer(chosenSender, chosenID)
+      MoneyInputFrame_SetCopper(detail.feeInput, offer and offer.fee or row.entry.post.fee)
+    end
     ShowDetail()
   end
 
@@ -291,7 +341,9 @@ local function CreateBrowsePage(kind, texts, isOwnProfessionsOnly)
     local learned = isOwnProfessionsOnly and ns.GetPlayerProfessions()
     -- Adds a post when the filter and search let it through.
     local function Consider(sender, post, isOwn)
+      -- A work order agreed with another crafter is no longer open to them.
       if post.kind == kind and not hiddenProfessions[post.profession]
+          and (isOwn or not post.taker or ns.Comms:IsPlayer(post.taker))
           and IsListed(post.profession, learned) and PassesServiceFilter(post)
           and (not isOwnProfessionsOnly or CanCraft(post)) then
         local isFound, matches, matchCount = SearchPost(post, isOwn, text)
@@ -428,56 +480,230 @@ local function CreateBrowsePage(kind, texts, isOwnProfessionsOnly)
     end
   end
 
-  -- Builds the right page's detail: the post's name and icon, its lines, the list of its
-  -- materials or recipes, and its buttons.
-  local function CreateDetail(right)
+  -- Offers to craft the chosen work order for a fee, and presses the seal on the page.
+  local function SendOffer(fee)
+    local post = GetChosenPost()
+    if not post or isChosenOwn and not ns.allowSelfOffers then
+      return
+    end
+    ns.Comms:SendOffer(chosenSender, chosenID, math.min(fee, Protocol.MAX_FEE))
+    Cards.Stamp(detail.seal, detail.sealStamp)
+  end
+
+  local function OnAcceptClick()
+    local post = GetChosenPost()
+    if post then
+      SendOffer(post.fee)
+    end
+  end
+
+  local function OnOfferClick()
+    SendOffer(MoneyInputFrame_GetCopper(detail.feeInput))
+  end
+
+  -- Places a region at a height down a card, from its left padding to its right (right: false
+  -- for a label or a button, which keeps its width).
+  local function PlaceInCard(card, region, offset, isToRight)
+    local padding = Style.WorkOrders.FORM_CARD_PADDING
+    region:ClearAllPoints()
+    region:SetPoint("TOPLEFT", card, "TOPLEFT", padding, -offset)
+    if isToRight then
+      region:SetPoint("RIGHT", card, "RIGHT", -padding, 0)
+    end
+  end
+
+  -- Adds a label to a card (placed by FitAgreementCard); returns it.
+  local function AddAgreementLabel(parent, text)
+    local label = Style:CreateSpellbookText(parent, Spellbook.FONT_DETAIL)
+    label:SetWidth(Style.WorkOrders.LABEL_WIDTH)
+    label:SetText(text)
+    return label
+  end
+
+  -- Adds a label and its value beside it to the agreement's card; returns both.
+  local function AddAgreementRow(parent, text)
+    local metrics = Style.WorkOrders
+    local label = AddAgreementLabel(parent, text)
+    local value = Style:CreateSpellbookText(parent, Spellbook.FONT_DETAIL)
+    value:SetPoint("TOPLEFT", label, "TOPRIGHT")
+    value:SetPoint("RIGHT", detail.agreementCard, "RIGHT", -metrics.FORM_CARD_PADDING, 0)
+    return label, value
+  end
+
+  -- Adds a button to a card (placed by FitAgreementCard), as wide as the Whisper button.
+  local function AddCardButton(card, text, onClick)
+    local button = Style:CreateButton(card, text)
+    button:SetWidth(Style.WorkOrders.WHISPER_BUTTON_WIDTH)
+    button:SetScript("OnClick", onClick)
+    return button
+  end
+
+  -- Builds the agreement's card: who posted it, whose materials and the note; then the client's
+  -- offer (the commission; a service's fee) and, for a work order, the button accepting it.
+  -- Laid out as each post shows (FitAgreementCard).
+  local function CreateAgreementCard(frame)
+    local metrics = Style.WorkOrders
+    local card = Cards.Create(frame, L["Agreement"])
+    detail.agreementCard = card
+    local labels, values = {}, {}
+    detail.labels, detail.values = labels, values
+    for _, row in ipairs({ { "poster", L["Posted by"] }, { "materials", L["Materials"] },
+        { "note", L["Note"] }, { "fee", isOrders and L["Client offer"] or L["Fee"] } }) do
+      labels[row[1]], values[row[1]] = AddAgreementRow(card, row[2])
+    end
+    values.poster:SetWordWrap(false)
+    values.note:SetMaxLines(metrics.DETAIL_NOTE_LINES)
+    if isOrders then
+      detail.acceptButton = AddCardButton(card, L["Accept commission"], OnAcceptClick)
+    end
+    return card
+  end
+
+  -- Builds a work order's counter offer card: the player's own price, the button offering it,
+  -- and where their offer stands (hidden together on their own work order).
+  local function CreateCounterCard(frame)
+    local metrics = Style.WorkOrders
+    local padding = metrics.FORM_CARD_PADDING
+    local card = Cards.Create(frame, L["Counter offer"])
+    detail.counterCard = card
+    detail.labels.price = AddAgreementLabel(card, L["Your offer"])
+    local boxStart = metrics.LABEL_WIDTH + Style.Options.EDIT_BOX_ART_INSET
+    detail.feeInput = Style:CreateMoneyInput(card, "Jukahama_WorkOrdersOfferFee")
+    detail.feeInput:SetPoint("LEFT", detail.labels.price, "LEFT", boxStart, 0)
+    -- The price boxes reach the card's right edge, following its width.
+    card:SetScript("OnSizeChanged", function(_, width)
+      Style:SetMoneyInputWidth(detail.feeInput, width - 2 * padding - boxStart)
+    end)
+    detail.offerButton = AddCardButton(card, L["Respond with offer"], OnOfferClick)
+    detail.offerStatus = Style:CreateSpellbookText(card, Spellbook.FONT_DETAIL)
+    return card
+  end
+
+  -- Lays the cards out down their rows: the agreement's note as many lines as it takes, a gap
+  -- before the client's offer, and the accept button and the counter offer card (its state only
+  -- once there is one) only where the player can offer; Whisper centred in the space under the
+  -- last card shown, in line with the cards' buttons.
+  function FitAgreementCard(canOffer)
+    local metrics = Style.WorkOrders
+    local labels, values = detail.labels, detail.values
+    local row = metrics.DETAIL_ROW_HEIGHT
+    local top = metrics.FORM_CARD_PADDING + metrics.FORM_CARD_TITLE_HEIGHT + metrics.CONTENT_GAP
+    local card = detail.agreementCard
+    local offset = top
+    for _, key in ipairs({ "poster", "materials", "note" }) do
+      PlaceInCard(card, labels[key], offset)
+      offset = offset + (key == "note"
+        and math.max(row, values.note:GetStringHeight() + metrics.CHOSEN_LINE_GAP) or row)
+    end
+    offset = offset + metrics.DETAIL_SECTION_GAP
+    PlaceInCard(card, labels.fee, offset)
+    offset = offset + row
+    if not isOrders then
+      card:SetHeight(offset + metrics.CONTENT_GAP + metrics.FORM_CARD_PADDING)
+      return
+    end
+    detail.acceptButton:SetShown(canOffer == true)
+    detail.counterCard:SetShown(canOffer == true)
+    if canOffer then
+      offset = offset + metrics.CONTENT_GAP
+      PlaceInCard(card, detail.acceptButton, offset)
+      offset = offset + Style.Button.HEIGHT
+    end
+    card:SetHeight(offset + metrics.CONTENT_GAP + metrics.FORM_CARD_PADDING)
+    local last = card
+    if canOffer then
+      last = detail.counterCard
+      -- The price boxes are taller than a line: their row takes a form row, the label centred.
+      offset = top + (metrics.FORM_ROW_HEIGHT - row) / 2
+      PlaceInCard(last, labels.price, offset)
+      offset = top + metrics.FORM_ROW_HEIGHT + metrics.CONTENT_GAP
+      PlaceInCard(last, detail.offerButton, offset)
+      offset = offset + Style.Button.HEIGHT
+      local status = detail.offerStatus
+      if status:GetText() and status:GetText() ~= "" then
+        offset = offset + metrics.CONTENT_GAP
+        PlaceInCard(last, status, offset, true)
+        offset = offset + status:GetStringHeight()
+      end
+      last:SetHeight(offset + metrics.CONTENT_GAP + metrics.FORM_CARD_PADDING)
+    end
+    detail.whisperSpace:SetPoint("TOPLEFT", last, "BOTTOMLEFT")
+  end
+
+  -- Builds a service's recipes card: the crafter's known recipes in a list filling it.
+  local function CreateRecipesCard(frame)
+    local metrics = Style.WorkOrders
+    local padding = metrics.FORM_CARD_PADDING
+    local card, offset = Cards.Create(frame, L["Recipes provided"])
+    local view
+    detail.list, view = Style:CreateScrollList(card, metrics.RECIPE_ROW_HEIGHT)
+    detail.list:SetPoint("TOPLEFT", padding, -(offset + metrics.CONTENT_GAP))
+    detail.list:SetPoint("BOTTOMRIGHT", -(padding + Style.Layout.SCROLLBAR_GAP), padding)
+    view:SetElementInitializer("Frame", InitializeDetailRow)
+    detail.listCard = card
+    return card
+  end
+
+  -- Builds the right page's detail: the item's card and the agreement's, then an order's counter
+  -- offer card or a service's recipes card, under one another; for an order the Whisper button
+  -- under the cards and the faction's wax seal in the bottom-right corner; for a service the
+  -- Whisper button at the page's foot.
+  local function CreateDetail(right, below)
+    local metrics = Style.WorkOrders
     local frame = CreateFrame("Frame", nil, right)
     frame:SetAllPoints()
     detail.frame = frame
-    local icon = Style:CreateSpellbookIcon(frame)
-    icon:SetPoint("TOPLEFT")
-    detail.icon = icon
-    local title = Style:CreateSpellbookText(frame, Spellbook.FONT_TITLE)
-    title:SetPoint("LEFT", icon, "RIGHT", Spellbook.ENTRY_TEXT_GAP, 0)
-    title:SetPoint("RIGHT")
-    title:SetWordWrap(false)
-    detail.title = title
-    -- The smaller, lighter word just after the title (placed as each post shows).
-    detail.aside = frame:CreateFontString(nil, "ARTWORK", Style.WorkOrders.DETAIL_ASIDE_FONT)
-    detail.aside:SetTextColor(unpack(Style.WorkOrders.ROW_ASIDE_COLOR))
-    detail.aside:SetWordWrap(false)
-    local previous = icon
-    -- Adds a line of text gap below the one before.
-    local function AddLine(font, gap)
-      local line = Style:CreateSpellbookText(frame, font or Spellbook.FONT_DETAIL)
-      line:SetPoint("TOPLEFT", previous, "BOTTOMLEFT", 0, -gap)
-      line:SetPoint("RIGHT", frame, "RIGHT")
-      previous = line
-      return line
-    end
-    local metrics = Style.WorkOrders
-    detail.info = AddLine(nil, metrics.DETAIL_TITLE_GAP)
-    detail.note = AddLine(nil, metrics.DETAIL_LINE_GAP)
-    detail.listHeading = AddLine(Spellbook.FONT_NAME, metrics.DETAIL_SECTION_GAP)
+    local itemCard, offset = Cards.Create(frame, isOrders and L["Work order"] or L["Service"])
+    -- As tall as what it shows (ShowDetail), so the cards under it get the rest.
+    detail.itemCard = itemCard
+    detail.item = Cards.CreateItem(itemCard, offset)
+    local agreementCard = CreateAgreementCard(frame)
+    -- Under them a work order's counter offer, or a service's recipes.
+    local lastCard = isOrders and CreateCounterCard(frame) or CreateRecipesCard(frame)
+    local cardGap = metrics.FORM_CARD_GAP
+    itemCard:SetPoint("TOPLEFT", below, "BOTTOMLEFT", 0, -cardGap)
+    agreementCard:SetPoint("TOPLEFT", itemCard, "BOTTOMLEFT", 0, -cardGap)
+    itemCard:SetPoint("RIGHT", frame, "RIGHT")
+    agreementCard:SetPoint("RIGHT", frame, "RIGHT")
+    lastCard:SetPoint("TOPLEFT", agreementCard, "BOTTOMLEFT", 0, -cardGap)
+    lastCard:SetPoint("RIGHT", frame, "RIGHT")
 
-    -- The one thing to do with a post: talk it over with its poster.
+    -- Talking it over with its poster: for an order in the space under the cards (its top set by
+    -- FitAgreementCard); for a service in the corner, the recipes reaching down to it.
     local whisper = Style:CreateButton(frame, L["Whisper"])
-    whisper:SetWidth(Style.WorkOrders.WHISPER_BUTTON_WIDTH)
-    whisper:SetPoint("BOTTOMLEFT")
+    whisper:SetWidth(metrics.WHISPER_BUTTON_WIDTH)
+    if isOrders then
+      detail.whisperSpace = CreateFrame("Frame", nil, frame)
+      detail.whisperSpace:SetPoint("BOTTOMRIGHT")
+      whisper:SetPoint("LEFT", detail.whisperSpace, "LEFT", metrics.FORM_CARD_PADDING, 0)
+    else
+      whisper:SetPoint("BOTTOMLEFT")
+      lastCard:SetPoint("BOTTOM", whisper, "TOP", 0, cardGap)
+    end
     whisper:SetScript("OnClick", OnWhisperClick)
     detail.whisper = whisper
     detail.ownText = Style:CreateSpellbookText(frame, Spellbook.FONT_DETAIL)
     detail.ownText:SetPoint("LEFT", whisper, "LEFT")
     detail.ownText:SetText(L["This is your post: others see it like this."])
+    if isOrders then
+      detail.seal, detail.sealStamp = Cards.CreateSeal(frame, "BOTTOMRIGHT")
+    end
+  end
 
-    local view
-    detail.list, view = Style:CreateScrollList(frame, Style.WorkOrders.RECIPE_ROW_HEIGHT)
-    detail.list:SetPoint("TOPLEFT", detail.listHeading, "BOTTOMLEFT", 0,
-      -Style.WorkOrders.DETAIL_LIST_GAP)
-    detail.list:SetPoint("RIGHT", frame, "RIGHT", -Style.Layout.SCROLLBAR_GAP
-      + Spellbook.SCROLLBAR_SHIFT, 0)
-    detail.list:SetPoint("BOTTOM", whisper, "TOP", 0, Spellbook.HEADING_GAP)
-    view:SetElementInitializer("Frame", InitializeDetailRow)
+  -- Enables the refresh button once the last refresh is far enough behind (both browsing pages
+  -- share it), checking again when that will be.
+  local function UpdateRefreshButton()
+    local wait = ns.Comms:GetRefreshWait()
+    refreshButton:SetEnabled(wait == 0)
+    if wait > 0 then
+      C_Timer.After(wait, UpdateRefreshButton)
+    end
+  end
+
+  -- Asks everyone online for their posts again.
+  local function OnRefreshClick()
+    ns.Comms:Refresh()
+    UpdateRefreshButton()
   end
 
   -- Builds the page's two halves.
@@ -510,7 +736,21 @@ local function CreateBrowsePage(kind, texts, isOwnProfessionsOnly)
     search = Style:CreateSearchBox(left)
     search:SetPoint("TOPLEFT", above, "BOTTOMLEFT", Style.Toolbar.SEARCH_INSET,
       -Spellbook.HEADING_GAP)
-    search:SetPoint("RIGHT", left, "RIGHT", listRight, 0)
+    -- The refresh button right of the search, at the list's right edge.
+    local refreshSize = Style.WorkOrders.REFRESH_SIZE
+    search:SetPoint("RIGHT", left, "RIGHT", listRight - refreshSize - Style.Layout.SPACING, 0)
+    refreshButton = CreateFrame("Button", nil, left, Style.Templates.REFRESH_BUTTON)
+    refreshButton:SetSize(refreshSize, refreshSize)
+    refreshButton:SetPoint("LEFT", search, "RIGHT", Style.Layout.SPACING, 0)
+    refreshButton:SetScript("OnClick", OnRefreshClick)
+    refreshButton:HookScript("OnEnter", function(button)
+      GameTooltip:SetOwner(button, "ANCHOR_RIGHT")
+      GameTooltip_SetTitle(GameTooltip, L["Refresh"])
+      GameTooltip_AddNormalLine(GameTooltip, L["Asks everyone online for their posts again. "
+        .. "It can be used once every %d seconds."]:format(ns.Comms.REFRESH_SECONDS), true)
+      GameTooltip:Show()
+    end)
+    refreshButton:HookScript("OnLeave", GameTooltip_Hide)
     search.Instructions:SetText(texts.searchHint)
     search:HookScript("OnTextChanged", function()
       page:Refresh()
@@ -526,9 +766,11 @@ local function CreateBrowsePage(kind, texts, isOwnProfessionsOnly)
     noPostsText:SetPoint("RIGHT", postList, "RIGHT")
     noPostsText:SetText(texts.noPosts)
 
-    CreateDetail(right)
+    -- The right page's heading, the chosen post's cards under it.
+    local _, detailLine = Style:AddSpellbookHeading(right, texts.detailHeading)
+    CreateDetail(right, detailLine)
     emptyText = Style:CreateSpellbookText(right, Spellbook.FONT_NAME)
-    emptyText:SetPoint("TOPLEFT")
+    emptyText:SetPoint("TOPLEFT", detailLine, "BOTTOMLEFT", 0, -Spellbook.HEADING_GAP)
     emptyText:SetPoint("RIGHT")
     emptyText:SetText(texts.empty)
   end
@@ -544,6 +786,7 @@ local function CreateBrowsePage(kind, texts, isOwnProfessionsOnly)
   -- Fills the page as it shows (the window's first update).
   function page:Show()
     self:Refresh()
+    UpdateRefreshButton()
     self.UpdateFilterText()
   end
 
@@ -551,10 +794,11 @@ local function CreateBrowsePage(kind, texts, isOwnProfessionsOnly)
 end
 
 ns.Pages.fulfil = CreateBrowsePage(Protocol.ORDER, { title = L["Fulfil work orders"],
-  heading = L["Work orders"], searchHint = L["Search work orders"],
+  heading = L["Work orders"], detailHeading = L["Request"], searchHint = L["Search work orders"],
   empty = L["Choose a work order on the left page to see it in full."],
   noPosts = L["No work orders you can craft from players online."] }, true)
 ns.Pages.find = CreateBrowsePage(Protocol.SERVICE, { title = L["Find services"],
-  heading = L["Find services"], searchHint = L["Search services and their recipes"],
+  heading = L["Find services"], detailHeading = L["Service"],
+  searchHint = L["Search services and their recipes"],
   empty = L["Choose a service on the left page to see the crafter's recipes."],
   noPosts = L["No services from players online."] })

@@ -9,7 +9,8 @@ local GetTime = GetTime
 -- players. Every poster sends a small digest of its posts (their revision and count) now and
 -- then and as they change; whoever sees a revision it does not have whispers the poster for the
 -- posts, and the poster whispers them back. A poster whose digests stop is offline (Board).
--- Messages go out one at a time from a queue, waiting whenever the game throttles them.
+-- Offers for work orders and their answers are whispered between the two players. Messages go out
+-- one at a time from a queue, waiting whenever the game throttles them.
 local Comms = {}
 ns.Comms = Comms
 
@@ -35,6 +36,10 @@ local MAX_QUEUE = 120
 local ASK_COOLDOWN = 30
 local ANSWER_COOLDOWN = 20
 local HELLO_REPLY_MAX_DELAY = 8
+-- Seconds between two refreshes the player asks for (answers to a hello are held back for
+-- ANSWER_COOLDOWN anyway, so sooner would bring nothing).
+local REFRESH_SECONDS = 30
+Comms.REFRESH_SECONDS = REFRESH_SECONDS
 -- How long the transport check waits for its own messages to come back.
 local SELF_TEST_SECONDS = 5
 
@@ -51,6 +56,8 @@ local queryAnsweredAt, helloAnsweredAt = {}, {}
 local fields = {}
 -- While the transport check runs: the chat types its own messages came back on.
 local selfTest
+-- When the player last asked for a refresh.
+local refreshedAt = -math.huge
 
 -- The module's settings.
 local function GetSettings()
@@ -216,6 +223,25 @@ local function IsPlayer(sender)
   return ownNames[sender] == true
 end
 
+-- Takes an offer, or an answer to one, from a player.
+local function HandleDeal(kind, sender, id, fee)
+  if kind == Protocol.OFFER then
+    ns.Board:AddOffer(sender, id, fee)
+  else
+    ns.Board:AnswerSentOffer(sender, id, fee, kind == Protocol.ACCEPT and "accepted" or "declined")
+  end
+end
+
+-- Whispers an offer or answer; one to the player themselves (offering on their own work order
+-- while testing, /juka orders self) is taken here, as the game does not echo whispers to oneself.
+local function SendDeal(kind, id, fee, target)
+  if IsPlayer(target) then
+    HandleDeal(kind, target, id, fee)
+  else
+    Send(Protocol.Deal(kind, id, fee), "WHISPER", target)
+  end
+end
+
 -- Reads a message from another player's addon. Anything not as it must be is dropped.
 local function OnAddonMessage(_, _, prefix, text, chatType, sender)
   if prefix ~= Protocol.PREFIX or issecretvalue(text) or issecretvalue(sender) then
@@ -255,9 +281,16 @@ local function OnAddonMessage(_, _, prefix, text, chatType, sender)
     if revision and count then
       ns.Board:FinishPosts(sender, revision, count)
     end
-  elseif kind == Protocol.QUERY and chatType == "WHISPER" then
-    -- Queries are between two players only.
+  elseif chatType ~= "WHISPER" then
+    -- Queries, offers and answers are between two players only.
+    return
+  elseif kind == Protocol.QUERY then
     SendPostsTo(sender)
+  elseif kind == Protocol.OFFER or kind == Protocol.ACCEPT or kind == Protocol.DECLINE then
+    local id, fee = Protocol.ReadDeal(fields)
+    if id then
+      HandleDeal(kind, sender, id, fee)
+    end
   end
 end
 
@@ -337,6 +370,63 @@ function Comms:OwnPostsChanged()
     SendPosts(nil)
     BroadcastDigest()
   end)
+end
+
+-- Returns the seconds left before the player may refresh again (0 when they may now).
+function Comms:GetRefreshWait()
+  return math.max(0, refreshedAt + REFRESH_SECONDS - GetTime())
+end
+
+-- The player asked for a refresh: says hello again, so everyone online answers with their
+-- digest (and is asked for posts that changed), and drops the posters gone quiet. Does nothing
+-- while the last refresh is still too recent.
+function Comms:Refresh()
+  if not isEnabled or self:GetRefreshWait() > 0 then
+    return
+  end
+  refreshedAt = GetTime()
+  Broadcast(Protocol.Hello())
+  ns.Board:Prune()
+end
+
+-- True when a sender (as the game reports one) is the player.
+function Comms:IsPlayer(sender)
+  return IsPlayer(sender)
+end
+
+-- Offers to craft a poster's work order (its ID) for a fee.
+function Comms:SendOffer(poster, id, fee)
+  ns.Board:NoteSentOffer(poster, id, fee)
+  SendDeal(Protocol.OFFER, id, fee, poster)
+end
+
+-- Accepts a crafter's offer for one of the player's work orders, and declines the others.
+function Comms:AcceptOffer(id, sender)
+  local fee, others = ns.Board:AcceptOffer(id, sender)
+  if not fee then
+    return
+  end
+  SendDeal(Protocol.ACCEPT, id, fee, sender)
+  for _, other in ipairs(others) do
+    SendDeal(Protocol.DECLINE, id, other.fee, other.sender)
+  end
+end
+
+-- Declines a crafter's offer for one of the player's work orders.
+function Comms:DeclineOffer(id, sender)
+  local fee = ns.Board:DeclineOffer(id, sender)
+  if fee then
+    SendDeal(Protocol.DECLINE, id, fee, sender)
+  end
+end
+
+-- Ends the agreement on one of the player's work orders: its crafter hears their offer is
+-- declined, and the work order takes offers again.
+function Comms:ReleaseOrder(id)
+  local taker, fee = ns.Board:ReleaseOwnPost(id)
+  if taker and fee then
+    SendDeal(Protocol.DECLINE, id, fee, taker)
+  end
 end
 
 -- True while the hidden channel is joined.

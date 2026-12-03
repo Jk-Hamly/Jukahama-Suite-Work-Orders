@@ -4,7 +4,9 @@ local GetTime = GetTime
 
 -- What the board knows: the posts of the players heard from (held while their digests keep
 -- coming, so a poster who logs off drops out), the playing character's own posts (saved), and
--- the recipes they know. Players settle a post between them by whisper.
+-- the recipes they know; and the deals on work orders: the offers crafters made for the player's
+-- orders and the offers the player made for others' (both this session only), and the crafter
+-- each of the player's orders was agreed with (its taker and agreed fee, saved on the post).
 local Board = {}
 ns.Board = Board
 
@@ -12,11 +14,18 @@ ns.Board = Board
 -- come every DIGEST_SECONDS (WorkOrdersComms.lua). The most posters held.
 Board.OFFLINE_SECONDS = 720
 local MAX_POSTERS = 500
+-- The most offers one of the player's work orders holds.
+local MAX_OFFERS = 10
 
 -- Sender "Name-Realm" -> { revision, seenAt, posts, pending (posts being received),
 -- pendingRevision, askedAt }.
 local posters = {}
 local posterCount = 0
+-- The player's work order ID -> the offers for it ({ sender, fee } each, as they came).
+local offers = {}
+-- Poster -> their work order ID -> the player's offer for it: { fee, state ("sent", "accepted",
+-- "declined") }.
+local sentOffers = {}
 
 -- Asks the board's window to show what changed (on the next frame, while it is open).
 local function Changed()
@@ -161,6 +170,10 @@ local function OwnChanged()
   local record = ns.GetOwnRecord()
   record.revision = record.revision + 1
   ns.Comms:OwnPostsChanged()
+  -- Trades are watched only while a work order is agreed.
+  if ns.Trade then
+    ns.Trade:Update()
+  end
   Changed()
 end
 
@@ -196,7 +209,7 @@ function Board:UpdateOwnPost(id, materials, fee, note)
   end
 end
 
--- Removes one of the player's posts (done, or no longer wanted).
+-- Removes one of the player's posts (done, or no longer wanted), and the offers for it.
 function Board:RemoveOwnPost(id)
   local posts = self:GetOwnPosts()
   for i = #posts, 1, -1 do
@@ -204,7 +217,133 @@ function Board:RemoveOwnPost(id)
       table.remove(posts, i)
     end
   end
+  offers[id] = nil
   OwnChanged()
+end
+
+-- Returns one of the player's work orders still open to offers (not agreed with a crafter), or
+-- nil.
+local function GetOpenOrder(id)
+  local post = Board:GetOwnPost(id)
+  if post and post.kind == ns.Protocol.ORDER and not post.taker then
+    return post
+  end
+end
+
+-- Takes a crafter's offer for one of the player's open work orders; a second from the same
+-- crafter replaces their first. Returns true when it was taken.
+function Board:AddOffer(sender, id, fee)
+  if not GetOpenOrder(id) then
+    return false
+  end
+  local list = offers[id] or {}
+  for _, offer in ipairs(list) do
+    if offer.sender == sender then
+      offer.fee = fee
+      Changed()
+      return true
+    end
+  end
+  if #list >= MAX_OFFERS then
+    return false
+  end
+  list[#list + 1] = { sender = sender, fee = fee }
+  offers[id] = list
+  Changed()
+  return true
+end
+
+-- Returns the offers for one of the player's work orders ({ sender, fee } each; none: empty).
+function Board:GetOffers(id)
+  return offers[id] or {}
+end
+
+-- Returns a crafter's offer for one of the player's work orders and its index, or nil.
+local function FindOffer(id, sender)
+  for index, offer in ipairs(offers[id] or {}) do
+    if offer.sender == sender then
+      return offer, index
+    end
+  end
+end
+
+-- Accepts a crafter's offer: the work order is agreed with them at their fee, sent out again
+-- with them as its taker, and takes no more offers. Returns the fee, and the other offers (now
+-- declined); nil when there is no such offer.
+function Board:AcceptOffer(id, sender)
+  local post, offer = GetOpenOrder(id), FindOffer(id, sender)
+  if not post or not offer then
+    return nil
+  end
+  local others = {}
+  for _, other in ipairs(offers[id]) do
+    if other ~= offer then
+      others[#others + 1] = other
+    end
+  end
+  offers[id] = nil
+  post.taker, post.agreedFee = sender, offer.fee
+  OwnChanged()
+  return offer.fee, others
+end
+
+-- Declines a crafter's offer. Returns its fee, or nil when there is no such offer.
+function Board:DeclineOffer(id, sender)
+  local offer, index = FindOffer(id, sender)
+  if not offer then
+    return nil
+  end
+  table.remove(offers[id], index)
+  Changed()
+  return offer.fee
+end
+
+-- Ends the agreement on one of the player's work orders, so it takes offers again. Returns the
+-- crafter it was agreed with and the agreed fee, or nil when it was not agreed.
+function Board:ReleaseOwnPost(id)
+  local post = self:GetOwnPost(id)
+  if not post or not post.taker then
+    return nil
+  end
+  local taker, fee = post.taker, post.agreedFee
+  post.taker, post.agreedFee = nil, nil
+  OwnChanged()
+  return taker, fee
+end
+
+-- Returns the player's work orders agreed with a crafter.
+function Board:GetAgreedPosts()
+  local agreed = {}
+  for _, post in ipairs(self:GetOwnPosts()) do
+    if post.taker then
+      agreed[#agreed + 1] = post
+    end
+  end
+  return agreed
+end
+
+-- Notes an offer the player sent for a poster's work order.
+function Board:NoteSentOffer(poster, id, fee)
+  sentOffers[poster] = sentOffers[poster] or {}
+  sentOffers[poster][id] = { fee = fee, state = "sent" }
+  Changed()
+end
+
+-- Returns the player's offer for a poster's work order ({ fee, state }), or nil.
+function Board:GetSentOffer(poster, id)
+  return sentOffers[poster] and sentOffers[poster][id]
+end
+
+-- A poster answered the player's offer (state "accepted" or "declined"); only an answer to an
+-- offer the player sent them, at its fee, counts. Returns true when it did.
+function Board:AnswerSentOffer(poster, id, fee, state)
+  local offer = self:GetSentOffer(poster, id)
+  if not offer or offer.fee ~= fee then
+    return false
+  end
+  offer.state = state
+  Changed()
+  return true
 end
 
 -- Returns the recipes the playing character knows of a profession (recipe -> true), or nil before

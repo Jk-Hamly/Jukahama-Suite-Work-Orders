@@ -20,10 +20,12 @@ local MAX_MESSAGE_BYTES = 255
 local MAX_NAME_BYTES = 64
 
 -- Message kinds: a poster's digest (its posts' revision and count), a hello from someone who
--- just came online, a query for a poster's posts, one post, and the end of the posts. Players
--- settle a post between them by whisper.
+-- just came online, a query for a poster's posts, one post, and the end of the posts; and,
+-- whispered between two players, a crafter's offer for a work order (its fee) and the customer's
+-- answer, accepted or declined (the fee answered).
 Protocol.DIGEST, Protocol.HELLO, Protocol.QUERY = "D", "H", "Q"
 Protocol.POST, Protocol.END = "P", "E"
+Protocol.OFFER, Protocol.ACCEPT, Protocol.DECLINE = "F", "A", "X"
 
 -- A post is an order (a customer's) or a service (a crafter's); the materials come from the
 -- customer, the crafter, or either (a service), and a "+" after says the materials' cost comes on
@@ -48,6 +50,15 @@ function Protocol.ReadMaterials(code)
   local who = code:sub(1, 1)
   return who ~= Protocol.CRAFTER_MATERIALS, who ~= Protocol.CUSTOMER_MATERIALS,
     code:sub(2, 2) == Protocol.PLUS_COST
+end
+
+-- The form a work order's taker (the crafter it was agreed with) must have to be sent: version
+-- 0.1.2 drops a post whose taker is not "Name-Realm", and with it all of its poster's posts.
+local TAKER_PATTERN = "^[^%s|~%-]+%-[^%s|~]+$"
+
+-- True when a name can be sent as a work order's taker.
+function Protocol.IsTakerName(name)
+  return type(name) == "string" and #name <= MAX_NAME_BYTES and name:match(TAKER_PATTERN) ~= nil
 end
 
 -- Returns text cut to at most maxBytes without splitting a character.
@@ -95,6 +106,24 @@ end
 
 function Protocol.End(revision, count)
   return Write(Protocol.END, revision, count)
+end
+
+-- A crafter's offer for one of the customer's work orders (its ID), and the customer's answer:
+-- kind Protocol.OFFER, ACCEPT or DECLINE, with the fee offered.
+function Protocol.Deal(kind, id, fee)
+  return Write(kind, id, fee)
+end
+
+-- Returns the work order ID and fee of a split offer or answer, or nil when either is wrong.
+function Protocol.ReadDeal(fields)
+  if #fields ~= 4 then
+    return nil
+  end
+  local id, fee = ReadNumber(fields[3]), ReadNumber(fields[4])
+  if not id or not fee or fee > Protocol.MAX_FEE then
+    return nil
+  end
+  return id, fee
 end
 
 -- The letters a list of known recipes is written in, six recipes to a letter (none is a
@@ -147,20 +176,22 @@ function Protocol.DecodeKnown(rows, text)
 end
 
 -- Writes one of the sender's posts: { id, kind, profession, recipe (0: any), materials, fee,
--- note }, with an empty field where version 0.1.0 wrote who took it; a service also carries the
+-- note, taker (a work order's crafter agreed with, when it has a form that can be sent) }; a
+-- service also carries the
 -- recipes its crafter knows (knownCount: how many recipes the profession has, known: EncodeKnown's
 -- text).
 function Protocol.Post(revision, post, knownCount, known)
+  local taker = Protocol.IsTakerName(post.taker) and post.taker or ""
   if known then
     -- The note gives way, so the message keeps to its 255 bytes with the recipes in it.
     local rest = Write(Protocol.POST, revision, post.id, post.kind, post.profession, post.recipe,
-      post.materials, post.fee, "", "", knownCount, known)
+      post.materials, post.fee, taker, "", knownCount, known)
     local note = CutText(Protocol.CleanNote(post.note), math.max(0, MAX_MESSAGE_BYTES - #rest))
     return Write(Protocol.POST, revision, post.id, post.kind, post.profession, post.recipe,
-      post.materials, post.fee, "", note, knownCount, known)
+      post.materials, post.fee, taker, note, knownCount, known)
   end
   return Write(Protocol.POST, revision, post.id, post.kind, post.profession, post.recipe,
-    post.materials, post.fee, "", Protocol.CleanNote(post.note))
+    post.materials, post.fee, taker, Protocol.CleanNote(post.note))
 end
 
 -- Splits a message into fields (into the reused list fields) and returns its kind, or nil for a
@@ -190,7 +221,8 @@ end
 -- profession, recipe) says whether a recipe is one of that profession's; professions maps the
 -- professions' skill lines to true; recipeRows(profession) returns its rows in the recipe data.
 -- A service's known recipes become post.known (a list of recipe IDs), when the sender's recipe
--- data matches this one's (the same count); otherwise the service shows without them.
+-- data matches this one's (the same count); otherwise the service shows without them. A work
+-- order agreed with a crafter has post.taker.
 function Protocol.ReadPost(fields, professions, isRecipe, recipeRows)
   if #fields ~= 11 and #fields ~= 13 then
     return nil
@@ -206,7 +238,7 @@ function Protocol.ReadPost(fields, professions, isRecipe, recipeRows)
   if (recipe ~= 0 or kind == Protocol.ORDER) and not isRecipe(profession, recipe) then
     return nil
   end
-  if taker ~= "" and (#taker > MAX_NAME_BYTES or not taker:match("^[^%s|~%-]+%-[^%s|~]+$")) then
+  if taker ~= "" and not Protocol.IsTakerName(taker) then
     return nil
   end
   local known
@@ -224,5 +256,6 @@ function Protocol.ReadPost(fields, professions, isRecipe, recipeRows)
   end
   return { id = id, kind = kind, profession = profession, recipe = recipe,
     materials = materials, fee = fee,
-    note = Protocol.CleanNote(fields[11]), known = known }
+    note = Protocol.CleanNote(fields[11]), known = known,
+    taker = taker ~= "" and taker or nil }
 end

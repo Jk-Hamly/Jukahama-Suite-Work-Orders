@@ -5,11 +5,14 @@ local L = Jukahama.L
 
 -- Work orders between players: a customer posts an order for a recipe (who brings the
 -- materials, the fee offered), a crafter posts a service (a recipe or a whole profession, and the
--- fee asked), and either side claims the other's post. Posts travel between players' addons on a
--- hidden channel of the realm and the guild (WorkOrdersComms.lua), and show only while their
--- poster is online. The window is the core's book (WorkOrdersWindow.lua), one page for posting
--- and one for fulfilling. No addon can hold gold or materials: they change hands in the game's trade
--- window, on the two players' word, and nothing here fills a trade, whispers or invites for them.
+-- fee asked). A crafter offers to craft a work order (for its commission or their own price), and
+-- the customer accepts or declines; once a trade with the crafter agreed with brings the crafted
+-- item, the work order closes as fulfilled (WorkOrdersTrade.lua). Posts travel between players'
+-- addons on a hidden channel of the realm and the guild (WorkOrdersComms.lua), and show only while
+-- their poster is online. The window is the core's book (WorkOrdersWindow.lua), with pages for
+-- posting and for browsing. No addon can hold gold or materials: they change hands in the game's
+-- trade window, on the two players' word, and nothing here fills a trade, whispers or invites for
+-- them.
 local defaults = {
   enabled = true,
   -- Where posts are shared: the realm's hidden work orders channel, and the guild.
@@ -110,10 +113,18 @@ function ns.GetOwnRecord()
   return record
 end
 
--- Opens or closes the window ("/juka orders"), or runs the transport check ("/juka orders test").
+-- Opens or closes the window ("/juka orders"), runs the transport check ("/juka orders test"),
+-- or, for testing alone, lets the player offer on their own work orders this session and answer
+-- the offer themselves ("/juka orders self", again to stop).
 local function OnCommand(rest)
   if rest == "test" then
     ns.Comms:RunSelfTest()
+  elseif rest == "self" then
+    ns.allowSelfOffers = not ns.allowSelfOffers
+    Jukahama:Print(ns.allowSelfOffers
+      and L["Work orders: you can offer on your own work orders (for testing) until you log out."]
+      or L["Work orders: offers on your own work orders are off."])
+    ns.Window:QueueRefresh()
   else
     Module:ToggleWindow()
   end
@@ -130,9 +141,11 @@ end
 
 function Module:OnEnable()
   Jukahama:RegisterCommand("orders", L["Open the work orders; 'test' checks that work orders "
-    .. "reach other players."], OnCommand)
+    .. "reach other players; 'self' lets you offer on your own work orders, for testing."],
+    OnCommand)
   ns.Comms:Enable()
   ns.Known:Enable()
+  ns.Trade:Enable()
 end
 
 -- Re-applies the window's settings and where posts are shared after a profile change.
